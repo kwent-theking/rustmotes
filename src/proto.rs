@@ -188,9 +188,9 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
             SONG if version == 3 => song = Some(Arc::<[u8]>::from(body)),
             ICON => {
                 let n = b.i32()?;
-                // A negative size is a JPEG XL, which there is no reader for here.
-                if n > 0 {
-                    icon = Some(b.bytes(n as usize)?.to_vec());
+                // The size of a JPEG XL is negative, that of a PNG positive.
+                if n > 0 || (n < 0 && version >= 0x13) {
+                    icon = b.bytes(n.unsigned_abs() as usize).ok().map(<[u8]>::to_vec);
                 }
             }
             REMOVE_IDS => {

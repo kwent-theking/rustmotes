@@ -1,13 +1,13 @@
-//! Reads the PNG icons that players and servers give their emotes.
+//! Reads PNG images: the icons that players and servers give their emotes, and the textures of models.
 
-/// A square picture.
 pub struct Image {
-    pub side: u32,
+    pub width: u32,
+    pub height: u32,
     pub rgba: Vec<u8>,
 }
 
-/// Bigger ones are not icons: Emotecraft's are 256 pixels.
-const MOST: usize = 1024;
+/// The most pixels an image may have (`NetworkUtils.MAX_TEXTURE_PIXELS`).
+pub const MOST_PIXELS: u64 = 2048 * 2048;
 
 pub fn read(bytes: &[u8]) -> Result<Image, &'static str> {
     let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").ok_or("not a PNG")?;
@@ -30,8 +30,8 @@ pub fn read(bytes: &[u8]) -> Result<Image, &'static str> {
     let h = head.ok_or("no header")?;
     let side = |i: usize| u32::from_be_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]) as usize;
     let (width, height, depth, colour) = (side(0), side(4), usize::from(h[8]), h[9]);
-    if width != height || width == 0 || width > MOST {
-        return Err("not a square of up to 1024 pixels");
+    if width == 0 || height == 0 || width as u64 * height as u64 > MOST_PIXELS {
+        return Err("too many pixels, or none");
     }
     if h[12] != 0 {
         return Err("interlaced");
@@ -103,7 +103,27 @@ pub fn read(bytes: &[u8]) -> Result<Image, &'static str> {
         }
         above.copy_from_slice(line);
     }
-    Ok(Image { side: width as u32, rgba })
+    Ok(Image { width: width as u32, height: height as u32, rgba })
+}
+
+/// The same PNG with only its picture. Emotecraft refuses one with anything more, such as a date or
+/// the name of a program, in a packet. `None` for a file that is no whole PNG.
+pub fn bare(bytes: &[u8]) -> Option<Vec<u8>> {
+    let sign = b"\x89PNG\r\n\x1a\n";
+    let mut rest = bytes.strip_prefix(sign)?;
+    let mut out = sign.to_vec();
+    loop {
+        let n = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let chunk = rest.get(..n.checked_add(12)?)?;
+        let kind = &chunk[4..8];
+        if matches!(kind, b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND") {
+            out.extend_from_slice(chunk);
+        }
+        if kind == b"IEND" {
+            return Some(out);
+        }
+        rest = &rest[chunk.len()..];
+    }
 }
 
 struct Bits<'a> {
@@ -241,11 +261,30 @@ fn inflate(data: &[u8], most: usize) -> Result<Vec<u8>, &'static str> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn bare_keeps_the_picture() {
+        let plain = std::fs::read("assets/rustmotes/textures/gui/sprites/icon/clap.png").unwrap();
+        let mut more = plain.clone();
+        more.splice(33..33, *b"\0\0\0\x04tEXta\0bc\0\0\0\0");
+        more.push(0);
+        let bare = super::bare(&more).unwrap();
+        assert_eq!(Some(&bare), super::bare(&plain).as_ref());
+        assert_eq!(super::read(&bare).unwrap().rgba, super::read(&plain).unwrap().rgba);
+        assert!((0..plain.len()).step_by(97).all(|n| super::bare(&plain[..n]).is_none()));
+        if let Ok(folder) = std::env::var("RUSTMOTES_OUT_BARE") {
+            for e in std::fs::read_dir("assets/rustmotes/textures/gui/sprites/icon").unwrap() {
+                let e = e.unwrap();
+                let bare = super::bare(&std::fs::read(e.path()).unwrap()).unwrap();
+                std::fs::write(std::path::Path::new(&folder).join(e.file_name()), bare).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn reads_the_icons() {
         for name in ["clap", "waving", "rock_paper_scissors"] {
             let bytes = std::fs::read(format!("assets/rustmotes/textures/gui/sprites/icon/{name}.png")).unwrap();
             let image = super::read(&bytes).unwrap();
-            assert_eq!(image.rgba.len(), (image.side * image.side * 4) as usize);
+            assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
             assert!(super::read(&bytes[..bytes.len() / 2]).is_err());
             if let Ok(folder) = std::env::var("RUSTMOTES_OUT_ICONS") {
                 std::fs::write(format!("{folder}/{name}.rgba"), image.rgba).unwrap();

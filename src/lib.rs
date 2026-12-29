@@ -4,6 +4,7 @@ pub mod anim;
 mod figure;
 mod game;
 pub mod json;
+pub mod jxl;
 mod library;
 pub mod png;
 pub mod proto;
