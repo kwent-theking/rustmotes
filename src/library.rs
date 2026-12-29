@@ -4,6 +4,7 @@
 use crate::anim::{Emote, load};
 use crate::json::Json;
 use crate::proto;
+use crate::song::Song;
 use crate::wire::{parse_uuid, uuid_text};
 use mod_api::{DynamicTextureAddress, DynamicTextureFilter, DynamicTextureSampler};
 use mod_api::{ClientHost, ConfigEntryKind, ConfigPath, Identifier};
@@ -261,7 +262,14 @@ fn read_file(host: &dyn ClientHost, file: &str) -> Vec<(Emote, Option<Vec<u8>>)>
     match load::from_json(&String::from_utf8_lossy(&bytes), name) {
         Ok(emotes) => {
             let icon = read(&format!("{stem}.png"));
-            emotes.into_iter().map(|e| (e, icon.clone())).collect()
+            let song = read(&format!("{stem}.opus")).and_then(|b| match Song::from_file(&b) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(why) => {
+                    eprintln!("[rustmotes] {stem}.opus: {why}");
+                    None
+                }
+            });
+            emotes.into_iter().map(|e| (Emote { song: song.clone(), ..e }, icon.clone())).collect()
         }
         Err(why) => {
             eprintln!("[rustmotes] {file}: {why}");

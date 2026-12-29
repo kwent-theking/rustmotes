@@ -10,7 +10,7 @@ fn built_ins_can_be_sent() {
             continue;
         }
         let emote = load::from_json(&std::fs::read_to_string(&path).unwrap(), "x").unwrap().remove(0);
-        let sent = proto::play(&emote, 0.0, Some(7)).unwrap_or_else(|| panic!("{path:?} is too big"));
+        let sent = proto::play(&emote, 0.0, Some(7), true).unwrap_or_else(|| panic!("{path:?} is too big"));
         let Ok(Some(proto::Received::Play { anim, player: 7, .. })) = proto::read(&sent) else {
             panic!("{path:?} does not read back")
         };
@@ -48,7 +48,7 @@ fn cost() {
         }
         let pose = start.elapsed().as_secs_f64() / 100_000.0;
         let start = Instant::now();
-        let sent = proto::play(&emote, 0.0, Some(7)).unwrap();
+        let sent = proto::play(&emote, 0.0, Some(7), true).unwrap();
         let write = start.elapsed();
         let start = Instant::now();
         let _ = std::hint::black_box(proto::read(&sent));

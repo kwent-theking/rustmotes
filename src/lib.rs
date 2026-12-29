@@ -7,6 +7,7 @@ pub mod json;
 mod library;
 pub mod png;
 pub mod proto;
+pub mod song;
 mod ui;
 pub mod wire;
 
@@ -100,6 +101,12 @@ impl Hooks for Rustmotes {
                 "expert",
                 SettingSpec::range("stop_speed", label("stopthreshold"), 0.02, 1.0, 0.01, 0.04)
                     .tooltip(tip("stopthreshold")),
+            ),
+            ("expert", SettingSpec::toggle("normalize", label("normalizeSoundVolume"), true)),
+            (
+                "expert",
+                SettingSpec::range("other_volume", label("otherEmoteVolume"), 0.0, 1.0, 0.05, 1.0)
+                    .tooltip(tip("otherEmoteVolume")),
             ),
         ] {
             let key = setting.key.clone();
@@ -206,7 +213,9 @@ impl Hooks for Rustmotes {
     }
 
     fn set_player_pose(&self, _: &dyn ClientHost, event: &mut SetPlayerPoseEvent<'_>) {
-        self.game().pose(event.player_ref.uuid(), event.player.partial, event.pose);
+        let mut game = self.game();
+        game.seen(event.player_ref.uuid(), event.player_ref.entity());
+        game.pose(event.player_ref.uuid(), event.player.partial, event.pose);
     }
 
     fn register_client_commands(&self, _: &mut dyn ClientHost, event: &mut RegisterClientCommandsEvent<'_>) {

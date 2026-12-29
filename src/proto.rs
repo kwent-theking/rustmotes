@@ -2,6 +2,7 @@
 
 use crate::anim::{Animation, Emote, codec, play};
 use crate::wire::{Reader, Res, Writer, bad};
+use crate::song::Song;
 use std::sync::Arc;
 
 pub const CHANNEL: &str = "emotecraft:emote";
@@ -56,13 +57,17 @@ impl Peer {
     pub fn takes_emotes(&self) -> bool {
         self.version(ANIMATION).is_some_and(|v| v >= codec::VERSION)
     }
+    /// Whether it takes songs in Opus.
+    pub fn takes_songs(&self) -> bool {
+        self.version(SONG).is_some_and(|v| v >= 3)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Received {
     /// The server has Emotecraft, and this is what it reads.
     Config(Peer),
-    Play { player: u128, anim: Arc<Animation>, tick: f32, forced: bool },
+    Play { player: u128, anim: Arc<Animation>, song: Option<Arc<Song>>, tick: f32, forced: bool },
     Stop { player: u128, emote: u128, forced: bool },
     /// An emote of the server's own.
     Offer { emote: Emote, icon: Option<Vec<u8>> },
@@ -115,10 +120,10 @@ pub fn config() -> Vec<u8> {
         .done()
 }
 
-/// Plays an emote. Its song is left out where it would make the packet too big, as Emotecraft does,
-/// and an animation too big by itself goes with fewer keyframes. `None` when even that is too big.
-pub fn play(emote: &Emote, tick: f32, player: Option<u128>) -> Option<Vec<u8>> {
-    let packet = |anim: &Animation, song: Option<&Arc<[u8]>>| {
+/// Plays an emote, with its song or without. The song is left out too where it would make the packet
+/// too big, as Emotecraft does: [`has_song`] tells. An animation too big by itself goes with fewer keyframes. `None` when even that is too big.
+pub fn play(emote: &Emote, tick: f32, player: Option<u128>, song: bool) -> Option<Vec<u8>> {
+    let packet = |anim: &Animation, song: Option<&Arc<Song>>| {
         let p = Packet::new(STREAM)
             .part(ANIMATION, codec::VERSION, |w| {
                 w.f32(tick);
@@ -126,13 +131,13 @@ pub fn play(emote: &Emote, tick: f32, player: Option<u128>) -> Option<Vec<u8>> {
             })
             .player(player);
         match song {
-            Some(s) => p.part(SONG, 3, |w| w.bytes(s)),
+            Some(s) => p.part(SONG, 3, |w| s.write(w)),
             None => p,
         }
         .done()
     };
     let fits = |p: &Vec<u8>| p.len() <= MAX_SENT;
-    Some(packet(&emote.anim, emote.song.as_ref()))
+    Some(packet(&emote.anim, emote.song.as_ref().filter(|_| song)))
         .filter(fits)
         .or_else(|| Some(packet(&emote.anim, None)).filter(fits))
         .or_else(|| {
@@ -141,6 +146,11 @@ pub fn play(emote: &Emote, tick: f32, player: Option<u128>) -> Option<Vec<u8>> {
                 .map(|by| packet(&play::simplified(&emote.anim, by), None))
                 .find(fits)
         })
+}
+
+/// Whether a packet of [`play`] carries a song: it is the last part, after the ones that always go.
+pub fn has_song(packet: &[u8], player: Option<u128>) -> bool {
+    packet[5] > 1 + u8::from(player.is_some())
 }
 
 pub fn stop(emote: u128, player: Option<u128>) -> Vec<u8> {
@@ -185,7 +195,10 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
                     *t = crate::anim::load::plain_text(Some(&crate::json::Json::Str(b.int_string()?)));
                 }
             }
-            SONG if version == 3 => song = Some(Arc::<[u8]>::from(body)),
+            SONG if version == 3 => match Song::read(&mut b) {
+                Ok(s) => song = Some(Arc::new(s)),
+                Err(why) => eprintln!("[rustmotes] a song was left out: {why}"),
+            },
             ICON => {
                 let n = b.i32()?;
                 // A negative size is a JPEG XL, which there is no reader for here.
@@ -207,7 +220,7 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
                 return bad("an emote without its animation or its player");
             };
             let tick = if tick.is_finite() { tick } else { 0.0 };
-            Some(Received::Play { player, anim, tick, forced })
+            Some(Received::Play { player, anim, song, tick, forced })
         }
         STOP => match (stopped, player) {
             (Some(emote), Some(player)) => Some(Received::Stop { player, emote, forced }),
