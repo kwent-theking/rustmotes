@@ -2,14 +2,17 @@
 
 use crate::anim::play::{self, Playing, Transform};
 use crate::anim::{BEND, Emote, POS, ROT, SCALE};
+use crate::layer::{Looks, Shown};
 use crate::library::{From, Library};
 use crate::proto::{self, Peer, Received};
+use crate::song::{Music, Singer, Song, Voice};
 use crate::wire::Writer;
 use mod_api::{
-    CameraType, ClientHost, HumanoidPart, Identifier, ModToast, PartPose, PlayerBodyPose, ServerboundPlayPacket,
-    Text,
+    BlockEntityDrawContext, CameraType, ClientHost, EntityRef, EntityRenderState, HumanoidPart, Identifier, ModToast,
+    PartPose, PlayerBodyPose, PosedParts, ServerboundPlayPacket, Text,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// How long a server has to answer, in ticks.
 const PATIENCE: u32 = 100;
@@ -31,6 +34,17 @@ struct Active {
     playing: Playing,
     /// The server makes the player play it: only the server stops it.
     forced: bool,
+    voice: Option<Voice>,
+    /// The player in the world, once drawn.
+    entity: Option<EntityRef>,
+    shown: Shown,
+}
+
+impl Active {
+    fn new(playing: Playing, song: Option<Arc<Song>>, forced: bool) -> Self {
+        let shown = Shown::new(&playing.anim);
+        Self { playing, forced, voice: song.map(Voice::new), entity: None, shown }
+    }
 }
 
 #[derive(Default)]
@@ -41,8 +55,10 @@ pub struct Game {
     pub library: Library,
     me: u128,
     players: HashMap<u128, Active>,
+    music: Music,
     /// The camera the player had before an emote, and the one Rustmotes gave it.
     camera: Option<(CameraType, CameraType)>,
+    looks: Looks,
 }
 
 pub enum Refused {
@@ -79,18 +95,25 @@ impl Game {
         self.camera = None;
     }
 
+    /// The game's own models may have changed.
+    pub fn reload(&mut self) {
+        self.looks.stale = true;
+    }
+
     pub fn has_server(&self) -> bool {
         matches!(self.server, Server::Has(_))
     }
 
     pub fn tick(&mut self, host: &mut dyn ClientHost) {
         self.greet(host);
+        self.looks.tick(host, self.players.values().map(|a| (&a.shown, &*a.playing.anim)));
         if host.is_paused() {
             return;
         }
         self.ticks += 1.0;
         let now = self.ticks;
         self.players.retain(|_, a| a.playing.moment(now).is_some());
+        self.sing(host);
         if self.playing_self().is_some() {
             if !may_play(host) {
                 self.stop(host);
@@ -136,7 +159,7 @@ impl Game {
         match packet {
             Received::Config(peer) => {
                 let first = !self.has_server();
-                let old = !peer.takes_emotes();
+                let old = peer.outdated();
                 self.server = Server::Has(peer);
                 if first {
                     let (key, colour) = if old {
@@ -147,9 +170,9 @@ impl Game {
                     tell(host, key, colour);
                 }
             }
-            Received::Play { player, anim, tick, forced } => {
+            Received::Play { player, anim, song, tick, forced } => {
                 let playing = Playing::new(anim, self.ticks, tick);
-                self.players.insert(player, Active { playing, forced: forced && player == self.me });
+                self.players.insert(player, Active::new(playing, song, forced && player == self.me));
                 if player == self.me {
                     self.turn_camera(host);
                 }
@@ -190,9 +213,15 @@ impl Game {
         if !may_play(host) {
             return Err(Refused::Moving);
         }
-        if self.has_server() {
-            match proto::play(emote, 0.0, self.named()) {
+        if let Server::Has(peer) = &self.server
+            && peer.takes_emotes()
+        {
+            let songs = peer.takes_songs();
+            match proto::play(peer, emote, 0.0, self.named()) {
                 Some(bytes) => {
+                    if songs && emote.song.is_some() && !proto::has_song(&bytes, self.named()) {
+                        toast(host, "emotecraft.song_too_big_to_send");
+                    }
                     if let Err(e) = send(host, proto::CHANNEL, &bytes) {
                         eprintln!("[rustmotes] the emote was not sent: {e:?}");
                     }
@@ -201,7 +230,7 @@ impl Game {
             }
         }
         let playing = Playing::new(emote.anim.clone(), self.ticks, 0.0);
-        self.players.insert(self.me, Active { playing, forced: false });
+        self.players.insert(self.me, Active::new(playing, emote.song.clone(), false));
         self.turn_camera(host);
         Ok(())
     }
@@ -211,8 +240,8 @@ impl Game {
         let Some(a) = self.players.get(&self.me).filter(|a| !a.forced) else { return false };
         let id = a.playing.anim.id;
         self.players.remove(&self.me);
-        if self.has_server() {
-            if let Err(e) = send(host, proto::CHANNEL, &proto::stop(id, self.named())) {
+        if let Server::Has(peer) = &self.server {
+            if let Err(e) = send(host, proto::CHANNEL, &proto::stop(peer, id, self.named())) {
                 eprintln!("[rustmotes] the stop was not sent: {e:?}");
             }
         }
@@ -241,9 +270,53 @@ impl Game {
         }
     }
 
+    /// The songs of everyone who plays an emote with one.
+    fn sing(&mut self, host: &dyn ClientHost) {
+        if self.music.measures_nothing() {
+            let next = self.library.entries.iter().filter_map(|e| e.emote.song.as_ref()).find(|s| !s.measured());
+            if let Some(song) = next {
+                self.music.measure(song.clone());
+            }
+        }
+        let (now, me) = (self.ticks, self.me);
+        let own = host.local_player().map(|p| p.entity());
+        let singers = self.players.iter_mut().filter_map(|(id, a)| {
+            let entity = if *id == me { own } else { a.entity };
+            let tick = a.playing.moment(now)?.tick;
+            Some(Singer { voice: a.voice.as_mut()?, tick, entity, own: *id == me })
+        });
+        self.music.tick(host, singers);
+    }
+
+    /// Remembers which entity a player is.
+    pub fn seen(&mut self, player: u128, entity: EntityRef) {
+        if let Some(a) = self.players.get_mut(&player) {
+            a.entity = Some(entity);
+        }
+    }
+
+    /// Draws the models and the moved items of the emote of the player drawn as `entity`. Tells whether
+    /// it moves what the main and the other hand hold: those items it drew itself.
+    pub fn draw(
+        &mut self,
+        entity: &EntityRenderState,
+        parts: &PosedParts,
+        slim: bool,
+        draw: &mut dyn BlockEntityDrawContext,
+    ) -> [bool; 2] {
+        let now = self.ticks + f64::from(entity.partial);
+        let Some(a) = self.players.values_mut().find(|a| a.shown.entity == Some(entity.id) && a.shown.any()) else {
+            return [false; 2];
+        };
+        let Some(m) = a.playing.moment(now) else { return [false; 2] };
+        let frame = play::Frame::new(&a.playing.anim, m);
+        a.shown.draw(&frame, &self.looks, entity, parts, slim, draw);
+        a.shown.hands()
+    }
+
     /// Poses a player's body where their emote is, `partial` of a tick after the last one.
-    pub fn pose(&self, player: u128, partial: f32, pose: &mut PlayerBodyPose) {
-        let Some(active) = self.players.get(&player) else { return };
+    pub fn pose(&mut self, host: &dyn ClientHost, player: u128, entity: u32, partial: f32, pose: &mut PlayerBodyPose) {
+        let Some(active) = self.players.get_mut(&player) else { return };
         let Some(m) = active.playing.moment(self.ticks + f64::from(partial)) else { return };
         let frame = play::Frame::new(&active.playing.anim, m);
         // Every number is finite by now, and every part one that can be posed.
@@ -272,6 +345,10 @@ impl Game {
             if bends && t[BEND] != 0.0 {
                 let _ = pose.set_bend(part, 0.0, t[BEND]);
             }
+        }
+        active.shown.posed(entity, pose);
+        if let Some(e) = active.entity.filter(|_| active.shown.moves_items()) {
+            active.shown.hold(host, e);
         }
     }
 }

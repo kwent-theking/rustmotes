@@ -160,6 +160,7 @@
   "rustmotes.too_big": "This emote is too big to send. Only you can see it.",
   "rustmotes.command.unknown": "There is no emote with that name. You have: %s",
   "rustmotes.join_message": "Say on join if the server has Emotecraft",
+  "rustmotes.site": "Find Emotes Online",
   "rustmotes.camera.front": "In front",
   "rustmotes.camera.back": "Behind",
   "rustmotes.camera.keep": "Don't change",

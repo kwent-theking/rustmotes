@@ -57,7 +57,7 @@ fn component_text(j: &Json) -> String {
 /// An id for an emote whose file has none, the same every time for the same animation.
 fn made_id(a: &Animation) -> u128 {
     let mut w = crate::wire::Writer::default();
-    super::codec::write(&mut w, a);
+    super::codec::write(&mut w, a, super::codec::VERSION);
     // FNV-1a, 128 bits.
     w.0.iter().fold(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d, |h: u128, b| {
         (h ^ u128::from(*b)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b)
@@ -192,7 +192,7 @@ fn emotecraft(root: &Json, file: &str) -> Result<Emote, String> {
 }
 
 /// Where a part's x, y and z rest, which an emote file counts from.
-fn rest_of(bone: &str) -> [f32; 3] {
+pub(super) fn rest_of(bone: &str) -> [f32; 3] {
     match bone {
         "right_arm" => [-5.0, 2.0, 0.0],
         "left_arm" => [5.0, 2.0, 0.0],
@@ -260,7 +260,7 @@ fn add_part(
 
 /// A file's easing belongs to the keyframe after it: moves each one along, and ends with a sliver
 /// that keeps the last (`PlayerAnimatorLoader.correctEasings`).
-fn shift_easings(frames: &mut Vec<Keyframe>) {
+pub(super) fn shift_easings(frames: &mut Vec<Keyframe>) {
     let mut easing = easing::IN_OUT_SINE;
     let mut args = Vec::new();
     for f in frames.iter_mut() {
@@ -318,9 +318,10 @@ fn bedrock(root: &Json, key: &str, a: &Json) -> Result<Emote, String> {
         .map(|(name, m)| {
             let p = m.get("pivot").map(Json::items).unwrap_or(&[]);
             let at = |i: usize| p.get(i).and_then(Json::f32).unwrap_or(0.0);
-            (bone_name(name), Custom { pivot: [at(0), at(1), at(2)], model: vec![0] })
+            let model = crate::model::from_json(m).map_err(|why| format!("bone {name}: {why}"))?;
+            Ok((bone_name(name), Custom { pivot: [at(0), at(1), at(2)], model }))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     let parents = own("parents")
         .entries()
         .iter()

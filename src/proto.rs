@@ -1,7 +1,8 @@
 //! Emotecraft's packets on the `emotecraft:emote` channel, as version 3.6.0 writes and reads them.
 
-use crate::anim::{Animation, Emote, codec, play};
+use crate::anim::{Animation, Emote, codec, legacy, play};
 use crate::wire::{Reader, Res, Writer, bad};
+use crate::song::Song;
 use std::sync::Arc;
 
 pub const CHANNEL: &str = "emotecraft:emote";
@@ -18,6 +19,8 @@ const STOP: u8 = 10;
 const FILE: u8 = 0x10;
 
 const ANIMATION: u8 = 0x99;
+/// The format before 3.0, for a side that doesn't name the one above.
+const OLD_ANIMATION: u8 = 0;
 const PLAYER_DATA: u8 = 1;
 const SONG: u8 = 3;
 const REMOVE_IDS: u8 = 5;
@@ -31,7 +34,7 @@ const TRACKS_PLAY: u8 = 0x80;
 /// What this client reads and writes: each part's id and version.
 const VERSIONS: [(u8, u8); 9] = [
     (ANIMATION, codec::VERSION),
-    (0, 4),
+    (OLD_ANIMATION, legacy::VERSION),
     (PLAYER_DATA, 1),
     (DISCOVERY, PROTOCOL as u8),
     (STOP_ID, 1),
@@ -42,7 +45,7 @@ const VERSIONS: [(u8, u8); 9] = [
 ];
 
 /// What the server said it reads and writes.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Peer(Vec<(u8, u8)>);
 
 impl Peer {
@@ -52,9 +55,43 @@ impl Peer {
     pub fn tracks_play(&self) -> bool {
         self.version(TRACKS_PLAY).is_some_and(|v| v != 0)
     }
-    /// Whether it takes emotes in the format Rustmotes sends.
+    /// The id and version an animation goes in: the newest both sides know.
+    fn animation(&self) -> Option<(u8, u8)> {
+        let (id, ours, theirs) = match self.version(ANIMATION) {
+            Some(v) => (ANIMATION, codec::VERSION, v),
+            None => (OLD_ANIMATION, legacy::VERSION, self.version(OLD_ANIMATION)?),
+        };
+        // Java's bytes have a sign.
+        (1..128).contains(&theirs).then(|| (id, ours.min(theirs)))
+    }
+    /// Whether Rustmotes knows a format it takes emotes in.
     pub fn takes_emotes(&self) -> bool {
-        self.version(ANIMATION).is_some_and(|v| v >= codec::VERSION)
+        self.animation().is_some()
+    }
+    /// Whether it is an older Emotecraft, which may not show an emote whole
+    /// (`ClientPacketManager.isInstanceOutdatedForStreaming`).
+    pub fn outdated(&self) -> bool {
+        [(ANIMATION, codec::VERSION), (SONG, 3)].iter().any(|(id, ours)| self.version(*id).is_none_or(|v| v < *ours))
+    }
+    /// Whether it takes songs in Opus.
+    pub fn takes_songs(&self) -> bool {
+        self.version(SONG).is_some_and(|v| (3..128).contains(&v))
+    }
+    /// The version of its packets.
+    fn protocol(&self) -> i32 {
+        self.version(DISCOVERY).map_or(PROTOCOL, i32::from)
+    }
+    #[cfg(test)]
+    pub fn new(versions: &[(u8, u8)]) -> Self {
+        Self(versions.to_vec())
+    }
+}
+
+#[cfg(test)]
+impl Default for Peer {
+    /// Another one as new as this.
+    fn default() -> Self {
+        Self(VERSIONS.to_vec())
     }
 }
 
@@ -62,7 +99,7 @@ impl Peer {
 pub enum Received {
     /// The server has Emotecraft, and this is what it reads.
     Config(Peer),
-    Play { player: u128, anim: Arc<Animation>, tick: f32, forced: bool },
+    Play { player: u128, anim: Arc<Animation>, song: Option<Arc<Song>>, tick: f32, forced: bool },
     Stop { player: u128, emote: u128, forced: bool },
     /// An emote of the server's own.
     Offer { emote: Emote, icon: Option<Vec<u8>> },
@@ -75,9 +112,9 @@ struct Packet {
 }
 
 impl Packet {
-    fn new(purpose: u8) -> Self {
+    fn new(purpose: u8, protocol: i32) -> Self {
         let mut out = Writer::default();
-        out.i32(PROTOCOL);
+        out.i32(protocol);
         out.u8(purpose);
         out.u8(0);
         Self { out, parts: 0 }
@@ -91,11 +128,14 @@ impl Packet {
         self.parts += 1;
         self
     }
-    fn player(self, player: Option<u128>) -> Self {
+    fn player(self, player: Option<u128>, peer: &Peer) -> Self {
+        let version = peer.version(PLAYER_DATA).unwrap_or(0).min(1);
         match player {
-            Some(id) => self.part(PLAYER_DATA, 1, |w| {
+            Some(id) => self.part(PLAYER_DATA, version, |w| {
                 w.uuid(id);
-                w.bool(false);
+                if version >= 1 {
+                    w.bool(false);
+                }
             }),
             None => self,
         }
@@ -107,7 +147,7 @@ impl Packet {
 }
 
 pub fn config() -> Vec<u8> {
-    Packet::new(CONFIG)
+    Packet::new(CONFIG, PROTOCOL)
         .part(DISCOVERY, PROTOCOL as u8, |w| {
             w.i32(VERSIONS.len() as i32);
             VERSIONS.iter().for_each(|(id, version)| w.bytes(&[*id, *version]));
@@ -115,18 +155,25 @@ pub fn config() -> Vec<u8> {
         .done()
 }
 
-/// Plays an emote. Its song is left out where it would make the packet too big, as Emotecraft does,
-/// and an animation too big by itself goes with fewer keyframes. `None` when even that is too big.
-pub fn play(emote: &Emote, tick: f32, player: Option<u128>) -> Option<Vec<u8>> {
-    let packet = |anim: &Animation, song: Option<&Arc<[u8]>>| {
-        let p = Packet::new(STREAM)
-            .part(ANIMATION, codec::VERSION, |w| {
-                w.f32(tick);
-                codec::write(w, anim);
+/// Plays an emote. Its song is left out where it would make the packet too big, as Emotecraft does:
+/// [`has_song`] tells. An animation too big by itself goes with fewer keyframes. `None` when even that is
+/// too big, or `peer` takes no format there is.
+pub fn play(peer: &Peer, emote: &Emote, tick: f32, player: Option<u128>) -> Option<Vec<u8>> {
+    let (id, version) = peer.animation()?;
+    let packet = |anim: &Animation, song: Option<&Arc<Song>>| {
+        let p = Packet::new(STREAM, peer.protocol())
+            .part(id, version, |w| {
+                if id == ANIMATION {
+                    w.f32(tick);
+                    codec::write(w, anim, version);
+                } else {
+                    w.i32(tick as i32);
+                    legacy::write(w, anim, version);
+                }
             })
-            .player(player);
-        match song {
-            Some(s) => p.part(SONG, 3, |w| w.bytes(s)),
+            .player(player, peer);
+        match song.filter(|_| peer.takes_songs()) {
+            Some(s) => p.part(SONG, 3, |w| s.write(w)),
             None => p,
         }
         .done()
@@ -143,8 +190,13 @@ pub fn play(emote: &Emote, tick: f32, player: Option<u128>) -> Option<Vec<u8>> {
         })
 }
 
-pub fn stop(emote: u128, player: Option<u128>) -> Vec<u8> {
-    Packet::new(STOP).player(player).part(STOP_ID, 1, |w| w.uuid(emote)).done()
+/// Whether a packet of [`play`] carries a song: it is the last part, after the ones that always go.
+pub fn has_song(packet: &[u8], player: Option<u128>) -> bool {
+    packet[5] > 1 + u8::from(player.is_some())
+}
+
+pub fn stop(peer: &Peer, emote: u128, player: Option<u128>) -> Vec<u8> {
+    Packet::new(STOP, peer.protocol()).player(player, peer).part(STOP_ID, 1, |w| w.uuid(emote)).done()
 }
 
 /// Reads a packet from the server. `Ok(None)` is one there is nothing to do for.
@@ -175,6 +227,10 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
                 let tick = b.f32()?;
                 anim = Some((tick, Arc::new(codec::read(&mut b, version)?)));
             }
+            OLD_ANIMATION => {
+                let tick = b.i32()? as f32;
+                anim = Some((tick, Arc::new(legacy::read(&mut b, version)?)));
+            }
             PLAYER_DATA => {
                 player = Some(b.uuid()?);
                 forced = version >= 1 && b.bool()?;
@@ -185,12 +241,15 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
                     *t = crate::anim::load::plain_text(Some(&crate::json::Json::Str(b.int_string()?)));
                 }
             }
-            SONG if version == 3 => song = Some(Arc::<[u8]>::from(body)),
+            SONG if version == 3 => match Song::read(&mut b) {
+                Ok(s) => song = Some(Arc::new(s)),
+                Err(why) => eprintln!("[rustmotes] a song was left out: {why}"),
+            },
             ICON => {
                 let n = b.i32()?;
-                // A negative size is a JPEG XL, which there is no reader for here.
-                if n > 0 {
-                    icon = Some(b.bytes(n as usize)?.to_vec());
+                // The size of a JPEG XL is negative, that of a PNG positive.
+                if n > 0 || (n < 0 && version >= 0x13) {
+                    icon = b.bytes(n.unsigned_abs() as usize).ok().map(<[u8]>::to_vec);
                 }
             }
             REMOVE_IDS => {
@@ -207,7 +266,7 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
                 return bad("an emote without its animation or its player");
             };
             let tick = if tick.is_finite() { tick } else { 0.0 };
-            Some(Received::Play { player, anim, tick, forced })
+            Some(Received::Play { player, anim, song, tick, forced })
         }
         STOP => match (stopped, player) {
             (Some(emote), Some(player)) => Some(Received::Stop { player, emote, forced }),

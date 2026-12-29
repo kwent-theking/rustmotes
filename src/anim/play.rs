@@ -18,9 +18,14 @@ pub const LEFT_LEG: usize = 4;
 pub const HEAD: usize = 5;
 pub const TORSO: usize = 6;
 /// The bones a bent torso carries.
-const TOP: [usize; 4] = [RIGHT_ARM, LEFT_ARM, HEAD, 9];
+const TOP: [usize; 4] = [RIGHT_ARM, LEFT_ARM, HEAD, CAPE];
 
-const PIVOTS: [[f32; 3]; 11] = [
+pub const RIGHT_ITEM: usize = 7;
+pub const LEFT_ITEM: usize = 8;
+pub const CAPE: usize = 9;
+pub const ELYTRA: usize = 10;
+
+pub const PIVOTS: [[f32; 3]; 11] = [
     [0.0, 12.0, 0.0],
     [5.0, 22.0, 0.0],
     [-5.0, 22.0, 0.0],
@@ -33,6 +38,9 @@ const PIVOTS: [[f32; 3]; 11] = [
     [0.0, 24.0, 2.0],
     [0.0, 24.0, 2.0],
 ];
+
+/// An emote's own bones past this many do not move: nobody makes them, and each costs time each frame.
+pub const MOST_CUSTOMS: usize = 256;
 
 /// Rotation, position, scale and bend, as [`super::Bone`] orders them.
 pub type Transform = [f32; CHANNELS];
@@ -56,6 +64,17 @@ pub struct Frame<'a> {
     tick: f32,
     bones: [Posed; BONES.len()],
     torso_bend: f32,
+    /// The emote's own bones, in the order of [`Animation::customs`].
+    customs: Vec<Own<'a>>,
+}
+
+/// A bone the emote adds, as posed.
+struct Own<'a> {
+    name: &'a str,
+    pivot: [f32; 3],
+    v: Transform,
+    /// The player's bone it is drawn on, when it has a model and its parents lead to one.
+    base: Option<usize>,
 }
 
 /// What of an emote is playing now.
@@ -201,8 +220,17 @@ fn has_end(anim: &Animation) -> bool {
 impl<'a> Frame<'a> {
     pub fn new(anim: &'a Animation, m: Moment) -> Self {
         let mut bones = [RESTING; BONES.len()];
-        let mut customs: Vec<(&str, [f32; 3], Transform)> =
-            anim.customs.iter().map(|(n, c)| (n.as_str(), c.pivot, IDENTITY)).collect();
+        let mut customs: Vec<Own<'_>> = anim
+            .customs
+            .iter()
+            .take(MOST_CUSTOMS)
+            .map(|(name, c)| Own {
+                name,
+                pivot: c.pivot,
+                v: IDENTITY,
+                base: if c.has_model() { base_parent(anim, name) } else { None },
+            })
+            .collect();
         for (name, bone) in &anim.bones {
             let mut posed = Posed { active: true, ..RESTING };
             for (i, c) in bone.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
@@ -213,25 +241,58 @@ impl<'a> Frame<'a> {
             }
             if let Some(i) = BONES.iter().position(|b| b == name) {
                 bones[i] = posed;
-            } else if let Some(c) = customs.iter_mut().find(|c| c.0 == name) {
-                c.2 = posed.v;
+            } else if let Some(c) = customs.iter_mut().find(|c| c.name == name) {
+                c.v = posed.v;
             }
         }
         if !anim.parents.is_empty() {
             for bone in anim.parents.iter().filter_map(|(c, _)| BONES.iter().position(|b| b == c)) {
                 bones[bone].on = (1 << CHANNELS) - 1;
             }
-            let mut done = vec![false; BONES.len() + customs.len()];
-            for i in 0..done.len() {
-                apply_parents(anim, i, &mut bones, &mut customs, &mut done);
+            let done = vec![false; BONES.len() + customs.len()];
+            let mut tree = Tree { anim, bones: &mut bones, customs: &mut customs, done };
+            // Before the bones above them take their own parents' poses.
+            for i in 0..tree.customs.len() {
+                if tree.customs[i].base.is_some() {
+                    tree.pose_drawn(i);
+                }
+            }
+            for i in 0..tree.done.len() {
+                tree.pose(i);
             }
         }
         let torso_bend = bones[TORSO].v[BEND];
-        Self { anim, tick: m.tick, bones, torso_bend }
+        Self { anim, tick: m.tick, bones, torso_bend, customs }
     }
 
     /// `bone`, starting from how the game posed it (`PlayerAnimBone` units: y up, from its rest).
     pub fn bone(&self, bone: usize, vanilla: Transform) -> Transform {
+        let mut out = self.unbent(bone, vanilla);
+        if self.carries(bone) {
+            let mut m = Matrix::translation([0.0, 18.0, 0.0]);
+            m.turn(0, self.torso_bend);
+            m.translate([0.0, -18.0, 0.0]);
+            m.apply(&mut out, PIVOTS[bone]);
+        }
+        out
+    }
+
+    /// Whether a bent torso takes `bone` with it.
+    fn carries(&self, bone: usize) -> bool {
+        self.anim.bend_others && self.torso_bend.abs() > 0.001 && TOP.contains(&bone)
+    }
+
+    /// The emote's own bone `i`: how it moves and the player's bone it is drawn on.
+    pub fn custom(&self, i: usize) -> Option<(Transform, Option<usize>)> {
+        self.customs.get(i).map(|c| (c.v, c.base))
+    }
+
+    pub fn pivot(&self, custom: usize) -> [f32; 3] {
+        self.customs[custom].pivot
+    }
+
+    /// [`bone`](Self::bone), not carried by a bent torso.
+    pub fn unbent(&self, bone: usize, vanilla: Transform) -> Transform {
         let mut out = vanilla;
         let posed = &self.bones[bone];
         if posed.active {
@@ -250,12 +311,6 @@ impl<'a> Frame<'a> {
                     posed.v[i]
                 };
             }
-        }
-        if self.anim.bend_others && self.torso_bend.abs() > 0.001 && TOP.contains(&bone) {
-            let mut m = Matrix::translation([0.0, 18.0, 0.0]);
-            m.turn(0, self.torso_bend);
-            m.translate([0.0, -18.0, 0.0]);
-            m.apply(&mut out, PIVOTS[bone]);
         }
         out
     }
@@ -276,9 +331,7 @@ impl<'a> Frame<'a> {
 
     /// Whether the emote moves `bone` at all.
     pub fn moves(&self, bone: usize) -> bool {
-        self.bones[bone].active
-            || self.bones[bone].on != 0
-            || (self.anim.bend_others && self.torso_bend.abs() > 0.001 && TOP.contains(&bone))
+        self.bones[bone].active || self.bones[bone].on != 0 || self.carries(bone)
     }
 }
 
@@ -292,65 +345,118 @@ fn ease(id: u8, t: f32) -> f32 {
     }
 }
 
-/// Turns bone `i` (the player's, then the emote's own) with the bone it hangs on, that one first.
-fn apply_parents(
-    anim: &Animation,
-    i: usize,
-    bones: &mut [Posed; BONES.len()],
-    customs: &mut [(&str, [f32; 3], Transform)],
-    done: &mut [bool],
-) {
-    if std::mem::replace(&mut done[i], true) {
-        return;
+/// The player's bone that the parents of an emote's own bone lead to (`findBaseParent`).
+fn base_parent(anim: &Animation, name: &str) -> Option<usize> {
+    let mut at = name;
+    // Parents that loop lead nowhere.
+    for _ in 0..=anim.customs.len() {
+        let (_, parent) = anim.parents.iter().find(|(c, _)| c == at)?;
+        if !anim.customs.iter().any(|(n, _)| n == parent) {
+            return BONES.iter().position(|b| b == parent);
+        }
+        at = parent;
     }
-    let name = if i < BONES.len() { BONES[i] } else { customs[i - BONES.len()].0 };
-    let Some((_, parent)) = anim.parents.iter().find(|(c, _)| c == name) else {
-        return;
-    };
-    let index = match customs.iter().position(|c| c.0 == parent) {
-        Some(c) => BONES.len() + c,
-        None => match BONES.iter().position(|b| b == parent) {
-            Some(b) => b,
-            None => return,
-        },
-    };
-    apply_parents(anim, index, bones, customs, done);
-    let (parent, pivot) = if index < BONES.len() {
-        (bones[index].v, PIVOTS[index])
-    } else {
-        let c = &customs[index - BONES.len()];
-        (c.2, c.1)
-    };
-    let mut m = Matrix::translation([pivot[0], pivot[1], -pivot[2]]);
-    m.pose(&parent);
-    m.scale([parent[SCALE], parent[SCALE + 1], parent[SCALE + 2]]);
-    m.translate([-pivot[0], -pivot[1], pivot[2]]);
-    if i < BONES.len() {
-        bones[i].active = true;
-        m.apply(&mut bones[i].v, PIVOTS[i]);
-    } else {
-        // The library gives an emote's own bone no pivot of its own here.
-        let c = &mut customs[i - BONES.len()];
-        m.apply(&mut c.2, c.1);
+    None
+}
+
+/// The bones of a player and then the emote's own, by one index, as they take their parents' poses
+/// (`applyCustomPivotPoints`).
+struct Tree<'t, 'a> {
+    anim: &'a Animation,
+    bones: &'t mut [Posed; BONES.len()],
+    customs: &'t mut [Own<'a>],
+    done: Vec<bool>,
+}
+
+impl<'a> Tree<'_, 'a> {
+    fn parent(&self, i: usize) -> Option<usize> {
+        let name = if i < BONES.len() { BONES[i] } else { self.customs[i - BONES.len()].name };
+        let (_, parent) = self.anim.parents.iter().find(|(c, _)| c == name)?;
+        match self.customs.iter().position(|c| c.name == parent) {
+            Some(c) => Some(BONES.len() + c),
+            None => BONES.iter().position(|b| b == parent),
+        }
+    }
+
+    /// Turns bone `i` with the bone it hangs on, that one first.
+    fn pose(&mut self, i: usize) {
+        if std::mem::replace(&mut self.done[i], true) {
+            return;
+        }
+        let Some(parent) = self.parent(i) else { return };
+        self.pose(parent);
+        // A drawn parent leaves its base out.
+        match parent.checked_sub(BONES.len()).and_then(|c| self.customs[c].base) {
+            Some(base) => {
+                self.pose(base);
+                self.turn(i, &[base, parent]);
+            }
+            None => self.turn(i, &[parent]),
+        }
+    }
+
+    /// Turns the emote's own bone `custom` with those of its parents that are the emote's too: the
+    /// player's bone above them turns it when it is drawn.
+    fn pose_drawn(&mut self, custom: usize) {
+        let i = BONES.len() + custom;
+        if std::mem::replace(&mut self.done[i], true) {
+            return;
+        }
+        let mut parents = Vec::new();
+        let mut at = i;
+        while let Some(p) = self.parent(at).filter(|p| *p >= BONES.len()) {
+            parents.push(p);
+            if self.customs[p - BONES.len()].base.is_some() {
+                self.pose_drawn(p - BONES.len());
+                break;
+            }
+            at = p;
+        }
+        if !parents.is_empty() {
+            parents.reverse();
+            self.turn(i, &parents);
+        }
+    }
+
+    fn turn(&mut self, i: usize, parents: &[usize]) {
+        let mut m = Matrix::translation([0.0; 3]);
+        for p in parents {
+            let (v, pivot) = match p.checked_sub(BONES.len()) {
+                None => (self.bones[*p].v, PIVOTS[*p]),
+                Some(c) => (self.customs[c].v, self.customs[c].pivot),
+            };
+            m.translate([pivot[0], pivot[1], -pivot[2]]);
+            m.pose(&v);
+            m.scale([v[SCALE], v[SCALE + 1], v[SCALE + 2]]);
+            m.translate([-pivot[0], -pivot[1], pivot[2]]);
+        }
+        if i < BONES.len() {
+            self.bones[i].active = true;
+            m.apply(&mut self.bones[i].v, PIVOTS[i]);
+        } else {
+            let c = &mut self.customs[i - BONES.len()];
+            m.apply(&mut c.v, c.pivot);
+        }
     }
 }
 
 /// A 3 by 3 turn and scale, by column, and a move.
-struct Matrix {
-    c: [[f32; 3]; 3],
-    t: [f32; 3],
+#[derive(Clone, Copy, Debug)]
+pub struct Matrix {
+    pub c: [[f32; 3]; 3],
+    pub t: [f32; 3],
 }
 
 impl Matrix {
-    fn translation(t: [f32; 3]) -> Self {
+    pub fn translation(t: [f32; 3]) -> Self {
         Self { c: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], t }
     }
-    fn translate(&mut self, v: [f32; 3]) {
+    pub fn translate(&mut self, v: [f32; 3]) {
         for row in 0..3 {
             self.t[row] += (0..3).map(|col| self.c[col][row] * v[col]).sum::<f32>();
         }
     }
-    fn turn(&mut self, axis: usize, angle: f32) {
+    pub fn turn(&mut self, axis: usize, angle: f32) {
         if angle == 0.0 {
             return;
         }
@@ -362,10 +468,13 @@ impl Matrix {
             self.c[b][row] = cb[row] * c - ca[row] * s;
         }
     }
-    fn scale(&mut self, v: [f32; 3]) {
+    pub fn scale(&mut self, v: [f32; 3]) {
         for col in 0..3 {
             self.c[col].iter_mut().for_each(|x| *x *= v[col]);
         }
+    }
+    pub fn at(&self, v: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|row| self.t[row] + (0..3).map(|col| self.c[col][row] * v[col]).sum::<f32>())
     }
     /// A bone's own move and turn (`translateMatrixForBone`, `rotateMatrixAroundBone`).
     fn pose(&mut self, v: &Transform) {
@@ -417,7 +526,8 @@ fn refit(anim: &Animation, c: &Channel, turns: bool, by: f32) -> Option<Channel>
     }
     // The first keyframe eases in and the last one out; a loop's seam eases into the one it returns to.
     let into = c.ends.partition_point(|end| *end <= anim.return_tick()).min(n - 1);
-    let last = if has_end(anim) { n - 2 } else { n - 1 };
+    // A last keyframe that only carries the seam's easing keeps it.
+    let last = if has_end(anim) || !anim.ease_before { n - 2 } else { n - 1 };
     if into + 1 >= last {
         return None;
     }

@@ -1,6 +1,7 @@
-//! `AnimationBinary` versions 6 and 7: an animation as Emotecraft 3.3 and later send it.
+//! `AnimationBinary`, versions 1 to 7: an animation as Emotecraft 3 and later send it. Version 6 packed it
+//! tighter, and version 7 added the models of an emote's own bones.
 
-use super::{Animation, BEND, Bone, CHANNELS, Channel, Custom, Keyframe, Loop, SCALE, Value, easing, expr};
+use super::{Animation, BEND, Bone, CHANNELS, Channel, Custom, Keyframe, Loop, POS, ROT, SCALE, Value, easing, expr};
 use crate::wire::{Reader, Res, Writer, bad};
 use expr::Expr;
 
@@ -20,8 +21,11 @@ const LENGTH_ZERO: i32 = 4;
 const LENGTH_ONE: i32 = 8;
 
 pub fn read(r: &mut Reader<'_>, version: u8) -> Res<Animation> {
+    if version == 0 {
+        return bad("there is no animation format 0");
+    }
     if version < 6 {
-        return bad(format!("animation format {version} is older than Rustmotes reads"));
+        return read_old(r, version);
     }
     let flags = r.varint()?;
     let on = |f: i32| flags & f != 0;
@@ -36,17 +40,7 @@ pub fn read(r: &mut Reader<'_>, version: u8) -> Res<Animation> {
     let id = r.uuid()?;
     let player_animator = on(PLAYER_ANIMATOR);
     let bones = list(r, |r| Ok((r.string()?, read_bone(r, player_animator)?)))?;
-    let sounds = list(r, |r| Ok((r.f32()?, r.string()?)))?;
-    let particles = list(r, |r| Ok((r.f32()?, [r.string()?, r.string()?, r.string()?])))?;
-    let instructions = list(r, |r| Ok((r.f32()?, r.string()?)))?;
-    let customs = list(r, |r| Ok((r.string()?, read_custom(r, version)?)))?;
-    let parents = list(r, |r| Ok((r.string()?, r.string()?)))?;
-    let finite = |v: Option<f32>| v.is_none_or(f32::is_finite);
-    let back = if let Loop::Return(t) = loops { t } else { 0.0 };
-    if !length.is_finite() || !finite(begin) || !finite(end) || !(0.0..=length.max(0.0)).contains(&back) {
-        return bad("the animation's times make no sense");
-    }
-    Ok(Animation {
+    let anim = Animation {
         id,
         length,
         loops,
@@ -56,12 +50,120 @@ pub fn read(r: &mut Reader<'_>, version: u8) -> Res<Animation> {
         begin,
         end,
         bones,
-        sounds,
-        particles,
-        instructions,
-        customs,
-        parents,
-    })
+        ..EMPTY
+    };
+    read_rest(r, version, anim)
+}
+
+const EMPTY: Animation = Animation {
+    id: 0,
+    length: 0.0,
+    loops: Loop::Once,
+    player_animator: false,
+    bend_others: false,
+    ease_before: true,
+    begin: None,
+    end: None,
+    bones: Vec::new(),
+    sounds: Vec::new(),
+    particles: Vec::new(),
+    instructions: Vec::new(),
+    customs: Vec::new(),
+    parents: Vec::new(),
+};
+
+/// Versions 1 to 5.
+fn read_old(r: &mut Reader<'_>, version: u8) -> Res<Animation> {
+    let length = r.f32()?;
+    let loops = match r.bool()? {
+        false => Loop::Once,
+        true if r.bool()? => Loop::Hold,
+        true => Loop::Return(r.f32()?),
+    };
+    let player_animator = r.bool()?;
+    let mut time = || Res::Ok(Some(r.f32()?).filter(|t| !t.is_nan()));
+    let (begin, end) = (time()?, time()?);
+    let (bend_others, ease_before) = if version > 1 { (r.bool()?, r.bool()?) } else { (true, true) };
+    let id = r.uuid()?;
+    let bones = list(r, |r| {
+        let name = r.string()?;
+        let mut bone = Bone::default();
+        for (i, channel) in bone.iter_mut().enumerate() {
+            let rest = f32::from(u8::from((SCALE..BEND).contains(&i)));
+            *channel = read_old_channel(r, player_animator.then_some(rest))?;
+            if negated(&name, i, version) {
+                *channel = negate(channel);
+            }
+        }
+        Ok((name, bone))
+    })?;
+    let anim = Animation { id, length, loops, player_animator, bend_others, ease_before, begin, end, bones, ..EMPTY };
+    read_rest(r, version, anim)
+}
+
+/// Whether a channel had the other sign: the body's before version 4, an item's y before version 5.
+fn negated(bone: &str, channel: usize, version: u8) -> bool {
+    match bone {
+        "body" => version < 4 && matches!(channel, POS | ROT | 1),
+        "right_item" | "left_item" => version < 5 && channel == POS + 1,
+        _ => false,
+    }
+}
+
+fn negate(c: &Channel) -> Channel {
+    let turned = |v: &Value| match v {
+        Value::Num(n) => Value::Num(-n),
+        v => v.clone(),
+    };
+    let frames = c.frames.iter().map(|f| Keyframe { start: turned(&f.start), end: turned(&f.end), ..f.clone() });
+    Channel::new(frames.collect())
+}
+
+fn read_old_channel(r: &mut Reader<'_>, rest: Option<f32>) -> Res<Channel> {
+    let mut frames: Vec<Keyframe> = Vec::new();
+    for _ in 0..r.count()? {
+        let length = r.f32()?;
+        if !length.is_finite() || length < 0.0 {
+            return bad("a keyframe's length makes no sense");
+        }
+        let end = match expr::read_list(r, 0)?.as_slice() {
+            [Expr::Num(n)] => Value::Num(*n),
+            e => Value::Expr(e.into()),
+        };
+        let start = match (frames.last(), rest) {
+            (Some(f), _) => f.end.clone(),
+            (None, Some(rest)) => Value::Num(rest),
+            (None, None) => end.clone(),
+        };
+        let easing = easing::known(r.u8()?);
+        let args = list(r, |r| expr::read_list(r, 0))?;
+        frames.push(Keyframe { length, start, end, easing, args });
+    }
+    Ok(Channel::new(frames))
+}
+
+/// What comes after the bones in every version, and whether all of it makes sense.
+fn read_rest(r: &mut Reader<'_>, version: u8, mut anim: Animation) -> Res<Animation> {
+    let sounds = list(r, |r| Ok((r.f32()?, r.string()?)))?;
+    let particles = list(r, |r| Ok((r.f32()?, [r.string()?, r.string()?, r.string()?])))?;
+    let instructions = list(r, |r| Ok((r.f32()?, r.string()?)))?;
+    let customs = list(r, |r| Ok((r.string()?, read_custom(r, version)?)))?;
+    let parents = list(r, |r| Ok((r.string()?, r.string()?)))?;
+    let finite = |v: Option<f32>| v.is_none_or(f32::is_finite);
+    let back = if let Loop::Return(t) = anim.loops { t } else { 0.0 };
+    if !anim.length.is_finite()
+        || !finite(anim.begin)
+        || !finite(anim.end)
+        || !(0.0..=anim.length.max(0.0)).contains(&back)
+    {
+        return bad("the animation's times make no sense");
+    }
+    anim.sounds = sounds;
+    anim.particles = particles;
+    anim.instructions = instructions;
+    anim.customs = customs;
+    anim.parents = parents;
+    Ok(anim)
 }
 
 fn list<T>(r: &mut Reader<'_>, mut item: impl FnMut(&mut Reader<'_>) -> Res<T>) -> Res<Vec<T>> {
@@ -201,7 +303,58 @@ fn copy_element(r: &mut Reader<'_>, w: &mut Writer) -> Res<()> {
     Ok(())
 }
 
-pub fn write(w: &mut Writer, a: &Animation) {
+/// Versions 1 to 5.
+fn write_old(w: &mut Writer, a: &Animation, version: u8) {
+    let time = |t: Option<f32>| t.unwrap_or(f32::NAN);
+    w.f32(a.length);
+    w.bool(a.repeats());
+    if a.repeats() {
+        w.bool(a.loops == Loop::Hold);
+    }
+    if let Loop::Return(t) = a.loops {
+        w.f32(t);
+    }
+    w.bool(a.player_animator);
+    w.f32(time(a.begin));
+    w.f32(time(a.end));
+    if version > 1 {
+        // A client that old crashes on a torso bend that moves the other bones.
+        let safe = version >= 3 || a.bone("torso").is_none_or(|t| t[BEND].is_empty());
+        w.bool(a.bend_others && safe);
+        w.bool(a.ease_before);
+    }
+    w.uuid(a.id);
+    w.varint(a.bones.len() as i32);
+    for (name, bone) in &a.bones {
+        w.string(name);
+        for (i, channel) in bone.iter().enumerate() {
+            let sign = if negated(name, i, version) { -1.0 } else { 1.0 };
+            w.varint(channel.frames.len() as i32);
+            for f in &channel.frames {
+                w.f32(f.length);
+                match &f.end {
+                    Value::Num(n) => expr::write_list(w, &[Expr::Num(n * sign)]),
+                    Value::Expr(e) => expr::write_list(w, e),
+                }
+                w.u8(f.easing);
+                w.varint(f.args.len() as i32);
+                f.args.iter().for_each(|a| expr::write_list(w, a));
+            }
+        }
+    }
+}
+
+/// Writes it as `version`, of the ones up to [`VERSION`].
+pub fn write(w: &mut Writer, a: &Animation, version: u8) {
+    if version < 6 {
+        write_old(w, a, version);
+    } else {
+        write_packed(w, a);
+    }
+    write_rest(w, a, version);
+}
+
+fn write_packed(w: &mut Writer, a: &Animation) {
     let flag = |on: bool, f: i32| if on { f } else { 0 };
     w.varint(
         flag(a.repeats(), PLAY_AGAIN)
@@ -226,6 +379,9 @@ pub fn write(w: &mut Writer, a: &Animation) {
             write_channel(w, channel);
         }
     }
+}
+
+fn write_rest(w: &mut Writer, a: &Animation, version: u8) {
     w.varint(a.sounds.len() as i32);
     for (at, sound) in &a.sounds {
         w.f32(*at);
@@ -245,7 +401,9 @@ pub fn write(w: &mut Writer, a: &Animation) {
     for (name, custom) in &a.customs {
         w.string(name);
         custom.pivot.iter().for_each(|v| w.f32(*v));
-        w.bytes(&custom.model);
+        if version >= 7 {
+            w.bytes(&custom.model);
+        }
     }
     w.varint(a.parents.len() as i32);
     for (child, parent) in &a.parents {

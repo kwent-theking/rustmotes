@@ -154,5 +154,18 @@
   "emotecraft.emote.rock_paper_scissors.name": "Камень, ножницы, бумага!",
   "emotecraft.emote.rock_paper_scissors.description": "Камень, бумага, ножницы!",
   "emotecraft.dataloss.msg": "Возможная потеря данных анимации",
-  "emotecraft.dataloss.descr": "Запись в этом формате может привести к потере данных или неправильному воспроизведению конечного файла!\nВы уверены, что хотите это сделать?"
+  "emotecraft.dataloss.descr": "Запись в этом формате может привести к потере данных или неправильному воспроизведению конечного файла!\nВы уверены, что хотите это сделать?",
+  "rustmotes.server.has": "На этом сервере есть Emotecraft. Твои эмоции видят все, у кого стоит Rustmotes или Emotecraft.",
+  "rustmotes.server.missing": "На этом сервере нет Emotecraft. Эмоции работают, но видишь их только ты.",
+  "rustmotes.too_big": "Эта эмоция слишком большая для отправки. Её видишь только ты.",
+  "rustmotes.command.unknown": "Эмоции с таким названием нет. У тебя есть: %s",
+  "rustmotes.join_message": "Сообщать при входе, есть ли на сервере Emotecraft",
+  "rustmotes.site": "Найти эмоции в интернете",
+  "rustmotes.camera.front": "Спереди",
+  "rustmotes.camera.back": "Сзади",
+  "rustmotes.camera.keep": "Не менять",
+  "rustmotes.close.press": "Нажать ещё раз",
+  "rustmotes.close.hold": "Удерживать",
+  "rustmotes.emote.cat.name": "Кот",
+  "rustmotes.emote.cat.description": "мяу"
 }

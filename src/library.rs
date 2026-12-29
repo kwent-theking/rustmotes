@@ -4,6 +4,7 @@
 use crate::anim::{Emote, load};
 use crate::json::Json;
 use crate::proto;
+use crate::song::Song;
 use crate::wire::{parse_uuid, uuid_text};
 use mod_api::{DynamicTextureAddress, DynamicTextureFilter, DynamicTextureSampler};
 use mod_api::{ClientHost, ConfigEntryKind, ConfigPath, Identifier};
@@ -110,8 +111,8 @@ impl Library {
         let id = emote.id();
         let icon = match self.icons.get(&id) {
             Some(known) if icon.is_some() => known.clone(),
-            _ => icon.and_then(|png| {
-                let made = make_icon(host, id, &png);
+            _ => icon.and_then(|file| {
+                let made = make_icon(host, id, &file);
                 self.icons.insert(id, made.clone());
                 made
             }),
@@ -261,7 +262,14 @@ fn read_file(host: &dyn ClientHost, file: &str) -> Vec<(Emote, Option<Vec<u8>>)>
     match load::from_json(&String::from_utf8_lossy(&bytes), name) {
         Ok(emotes) => {
             let icon = read(&format!("{stem}.png"));
-            emotes.into_iter().map(|e| (e, icon.clone())).collect()
+            let song = read(&format!("{stem}.opus")).and_then(|b| match Song::from_file(&b) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(why) => {
+                    eprintln!("[rustmotes] {stem}.opus: {why}");
+                    None
+                }
+            });
+            emotes.into_iter().map(|e| (Emote { song: song.clone(), ..e }, icon.clone())).collect()
         }
         Err(why) => {
             eprintln!("[rustmotes] {file}: {why}");
@@ -270,8 +278,20 @@ fn read_file(host: &dyn ClientHost, file: &str) -> Vec<(Emote, Option<Vec<u8>>)>
     }
 }
 
-fn make_icon(host: &mut dyn ClientHost, id: u128, png: &[u8]) -> Option<(String, f32)> {
-    let image = match crate::png::read(png) {
+/// Bigger ones are not icons: Emotecraft's are 256 pixels.
+const MOST_ICON: u32 = 1024;
+
+fn make_icon(host: &mut dyn ClientHost, id: u128, file: &[u8]) -> Option<(String, f32)> {
+    let read = if file.starts_with(b"\x89PNG") {
+        crate::png::read(file).map_err(String::from)
+    } else {
+        crate::jxl::read(file)
+    };
+    let image = match read {
+        Ok(i) if i.width != i.height || i.width > MOST_ICON => {
+            eprintln!("[rustmotes] an emote's icon was left out: not a square of up to {MOST_ICON} pixels");
+            return None;
+        }
         Ok(i) => i,
         Err(why) => {
             eprintln!("[rustmotes] an emote's icon was left out: {why}");
@@ -280,8 +300,8 @@ fn make_icon(host: &mut dyn ClientHost, id: u128, png: &[u8]) -> Option<(String,
     };
     let name = Identifier::parse(&format!("rustmotes:emote/{id:032x}")).ok()?;
     let sampler = DynamicTextureSampler::new(DynamicTextureFilter::Linear, DynamicTextureAddress::default());
-    match host.create_dynamic_texture_with(&name, image.side, image.side, &image.rgba, sampler) {
-        Ok(()) => Some((name.to_string(), image.side as f32)),
+    match host.create_dynamic_texture_with(&name, image.width, image.height, &image.rgba, sampler) {
+        Ok(()) => Some((name.to_string(), image.width as f32)),
         Err(e) => {
             eprintln!("[rustmotes] an emote's icon was left out: {e:?}");
             None

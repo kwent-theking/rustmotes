@@ -3,6 +3,7 @@
 pub mod codec;
 pub mod easing;
 pub mod expr;
+pub mod legacy;
 pub mod load;
 pub mod play;
 
@@ -87,12 +88,19 @@ pub enum Loop {
     Return(f32),
 }
 
-/// A bone an emote adds (`CustomModelBone`): its pivot, and its model as the wire had it. The model
-/// is not drawn; it is kept so the emote reaches other players whole.
+/// A bone an emote adds (`CustomModelBone`): its pivot, and its model in the wire's form, which
+/// [`crate::model`] reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Custom {
     pub pivot: [f32; 3],
     pub model: Vec<u8>,
+}
+
+impl Custom {
+    /// Whether it has elements or a parent model, the two flags [`crate::model`] draws by.
+    pub fn has_model(&self) -> bool {
+        self.model.first().is_some_and(|flags| flags & 0b1100 != 0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,8 +150,7 @@ pub struct Emote {
     pub description: String,
     pub author: String,
     pub anim: Arc<Animation>,
-    /// The song packet of an emote that came with music, as it came.
-    pub song: Option<Arc<[u8]>>,
+    pub song: Option<Arc<crate::song::Song>>,
 }
 
 impl Emote {
