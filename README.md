@@ -13,16 +13,20 @@ and see the emotes of everyone else on servers that have Emotecraft, whether the
   Emotecraft sees your emotes, and you see theirs. The server needs nothing new: its normal Emotecraft
   plugin or mod is enough.
 - On servers without Emotecraft your emotes still work, but only you see them.
+- Emotes play their music. Everyone near you hears it, and you hear theirs. Two settings change how loud it is.
+- Emotes can bring their own 3D models and move the items in your hands.
 - Add your own emotes: Emotecraft files (`.json`, `.emotecraft`) and Blockbench animations. Put them in the
-  folder that **Open Emotes Folder** shows you.
+  folder that **Open Emotes Folder** shows you. For music, put an `.opus` file with the same name beside the emote.
+- **Find Emotes Online**, under **All Emotes**, opens Emotecraft's library in your browser. Download an emote there
+  and put it in the same folder.
+- Servers with an older Emotecraft work too, back to its first animation format.
 - `/emotes-client play <name>` and `/emotes-client stop` work too.
 
-## What it can't do yet
+## Good to know
 
-- Emote music isn't played. An emote's song is still passed on, so Java players hear it.
-- Emotes with extra 3D models play without the models.
-- Very old servers (before Emotecraft 3.3) use an older animation format that Rustmotes doesn't read.
-- Emotes don't move held items, capes or elytra by themselves. Those follow the body.
+- Songs aren't included with the emotes that have one in Emotecraft. You still hear them when a Java player plays them.
+- Songs that are too long to send play only for you. A server takes about 30 KB from a player at once.
+- Capes and elytra follow the body, but emotes don't move them by themselves.
 
 ## Building
 
