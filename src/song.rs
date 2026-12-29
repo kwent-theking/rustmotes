@@ -521,10 +521,12 @@ impl Tape {
     }
 }
 
-/// How far ahead of the ears a song is decoded, in milliseconds.
-const AHEAD: u32 = 300;
-/// How much sound a stream wants before it starts, in milliseconds.
-const PREBUFFER: u32 = 100;
+/// How far ahead of the ears a song is decoded, in milliseconds. A frame may take as long.
+const AHEAD: u32 = 450;
+/// How much sound a stream wants before it starts, in milliseconds. It has room for twice that and
+/// 100 ms, which must hold [`AHEAD`] and the longest packet.
+const PREBUFFER: u32 = 250;
+const _: () = assert!(AHEAD as usize + FRAME * 1000 / RATE <= PREBUFFER as usize * 2 + 100);
 /// The most songs at once, as many as Java's sound engine streams.
 const MOST: usize = 8;
 /// How far a song is heard, in blocks.
