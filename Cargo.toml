@@ -10,6 +10,8 @@ edition = "2024"
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
 # Reads the JPEG XL images Emotecraft sends.
 jxl-oxide = { version = "=0.12.6", default-features = false }
+# Decodes the songs of emotes.
+opuscule = "=0.2.2"
 
 # The SDK build this mod is made for: `cargo horizon-mod update` moves it.
 [package.metadata.horizon]

@@ -106,7 +106,7 @@ fn older_servers_understand() {
             assert!(peer.takes_emotes() && peer.outdated() && !peer.tracks_play());
             let sent = proto::play(&peer, &emote, 3.0, Some(7)).unwrap_or_else(|| panic!("{path:?} is too big for {tag}"));
             assert_eq!(sent[..4], [0, 0, 0, 5], "the server's own packet version");
-            let Ok(Some(proto::Received::Play { anim, player: 7, tick, forced: false })) = proto::read(&sent) else {
+            let Ok(Some(proto::Received::Play { anim, player: 7, tick, forced: false, .. })) = proto::read(&sent) else {
                 panic!("{path:?} does not read back from {tag}")
             };
             assert_eq!((anim.id, tick), (emote.anim.id, 3.0));

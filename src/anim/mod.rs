@@ -143,8 +143,7 @@ pub struct Emote {
     pub description: String,
     pub author: String,
     pub anim: Arc<Animation>,
-    /// The song packet of an emote that came with music, as it came.
-    pub song: Option<Arc<[u8]>>,
+    pub song: Option<Arc<crate::song::Song>>,
 }
 
 impl Emote {
