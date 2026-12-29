@@ -245,10 +245,20 @@ impl Shown {
         self.items != [false; 2]
     }
 
-    /// Takes what the player holds in this frame.
+    /// Takes what the player holds in this frame. Where that is not known, the game draws it.
     pub fn hold(&mut self, host: &dyn ClientHost, player: EntityRef) {
-        let mut hands = [EquipmentSlot::MainHand, EquipmentSlot::OffHand]
-            .map(|slot| host.living(player).and_then(|p| p.equipment(host, slot)));
+        let slots = [EquipmentSlot::MainHand, EquipmentSlot::OffHand];
+        // `equipment` of a living entity answers a client for its own player only.
+        let worn = host.client_living_snapshot(player).and_then(|s| s.equipment);
+        let own = || host.local_player().filter(|p| p.entity() == player).and_then(|_| host.living(player));
+        let hands = match worn {
+            Some(mut worn) => Some(slots.map(|slot| worn[slot as usize].take())),
+            None => own().map(|p| slots.map(|slot| p.equipment(host, slot))),
+        };
+        let Some(mut hands) = hands else {
+            self.held = None;
+            return;
+        };
         self.main_left = player.main_arm(host) == Some(MainHand::Left);
         if self.main_left {
             hands.reverse();
