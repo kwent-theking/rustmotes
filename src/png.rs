@@ -1,13 +1,13 @@
-//! Reads the PNG icons that players and servers give their emotes.
+//! Reads PNG images: the icons that players and servers give their emotes, and the textures of models.
 
-/// A square picture.
 pub struct Image {
-    pub side: u32,
+    pub width: u32,
+    pub height: u32,
     pub rgba: Vec<u8>,
 }
 
-/// Bigger ones are not icons: Emotecraft's are 256 pixels.
-const MOST: usize = 1024;
+/// The most pixels an image may have (`NetworkUtils.MAX_TEXTURE_PIXELS`).
+pub const MOST_PIXELS: u64 = 2048 * 2048;
 
 pub fn read(bytes: &[u8]) -> Result<Image, &'static str> {
     let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").ok_or("not a PNG")?;
@@ -30,8 +30,8 @@ pub fn read(bytes: &[u8]) -> Result<Image, &'static str> {
     let h = head.ok_or("no header")?;
     let side = |i: usize| u32::from_be_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]) as usize;
     let (width, height, depth, colour) = (side(0), side(4), usize::from(h[8]), h[9]);
-    if width != height || width == 0 || width > MOST {
-        return Err("not a square of up to 1024 pixels");
+    if width == 0 || height == 0 || width as u64 * height as u64 > MOST_PIXELS {
+        return Err("too many pixels, or none");
     }
     if h[12] != 0 {
         return Err("interlaced");
@@ -103,7 +103,7 @@ pub fn read(bytes: &[u8]) -> Result<Image, &'static str> {
         }
         above.copy_from_slice(line);
     }
-    Ok(Image { side: width as u32, rgba })
+    Ok(Image { width: width as u32, height: height as u32, rgba })
 }
 
 struct Bits<'a> {
@@ -245,7 +245,7 @@ mod tests {
         for name in ["clap", "waving", "rock_paper_scissors"] {
             let bytes = std::fs::read(format!("assets/rustmotes/textures/gui/sprites/icon/{name}.png")).unwrap();
             let image = super::read(&bytes).unwrap();
-            assert_eq!(image.rgba.len(), (image.side * image.side * 4) as usize);
+            assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
             assert!(super::read(&bytes[..bytes.len() / 2]).is_err());
             if let Ok(folder) = std::env::var("RUSTMOTES_OUT_ICONS") {
                 std::fs::write(format!("{folder}/{name}.rgba"), image.rgba).unwrap();

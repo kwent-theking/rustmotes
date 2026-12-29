@@ -2,12 +2,14 @@
 
 use crate::anim::play::{self, Playing, Transform};
 use crate::anim::{BEND, Emote, POS, ROT, SCALE};
+use crate::layer::{Looks, Shown};
 use crate::library::{From, Library};
 use crate::proto::{self, Peer, Received};
 use crate::wire::Writer;
 use mod_api::{
-    CameraType, ClientHost, HumanoidPart, Identifier, ModToast, PartPose, PlayerBodyPose, ServerboundPlayPacket,
-    Text,
+    BlockEntityDrawContext, CameraType, ClientHost, EntityRenderState, EquipmentRender,
+    HumanoidPart, HumanoidRenderState, Identifier, ModToast, PartPose, PlayerBodyPose, PosedParts,
+    ServerboundPlayPacket, Text,
 };
 use std::collections::HashMap;
 
@@ -31,6 +33,14 @@ struct Active {
     playing: Playing,
     /// The server makes the player play it: only the server stops it.
     forced: bool,
+    shown: Shown,
+}
+
+impl Active {
+    fn new(playing: Playing, forced: bool) -> Self {
+        let shown = Shown::new(&playing.anim);
+        Self { playing, forced, shown }
+    }
 }
 
 #[derive(Default)]
@@ -43,6 +53,7 @@ pub struct Game {
     players: HashMap<u128, Active>,
     /// The camera the player had before an emote, and the one Rustmotes gave it.
     camera: Option<(CameraType, CameraType)>,
+    looks: Looks,
 }
 
 pub enum Refused {
@@ -79,12 +90,18 @@ impl Game {
         self.camera = None;
     }
 
+    /// The game's own models may have changed.
+    pub fn reload(&mut self) {
+        self.looks.stale = true;
+    }
+
     pub fn has_server(&self) -> bool {
         matches!(self.server, Server::Has(_))
     }
 
     pub fn tick(&mut self, host: &mut dyn ClientHost) {
         self.greet(host);
+        self.looks.tick(host, self.players.values().map(|a| (&a.shown, &*a.playing.anim)));
         if host.is_paused() {
             return;
         }
@@ -149,7 +166,7 @@ impl Game {
             }
             Received::Play { player, anim, tick, forced } => {
                 let playing = Playing::new(anim, self.ticks, tick);
-                self.players.insert(player, Active { playing, forced: forced && player == self.me });
+                self.players.insert(player, Active::new(playing, forced && player == self.me));
                 if player == self.me {
                     self.turn_camera(host);
                 }
@@ -201,7 +218,7 @@ impl Game {
             }
         }
         let playing = Playing::new(emote.anim.clone(), self.ticks, 0.0);
-        self.players.insert(self.me, Active { playing, forced: false });
+        self.players.insert(self.me, Active::new(playing, false));
         self.turn_camera(host);
         Ok(())
     }
@@ -241,9 +258,47 @@ impl Game {
         }
     }
 
+    /// The player drawn as entity `id`, if their emote adds something to them or moves what they
+    /// hold or wear.
+    fn dressed(&mut self, id: u32) -> Option<&mut Active> {
+        self.players.values_mut().find(|a| a.shown.entity == Some(id) && a.shown.any())
+    }
+
+    /// Takes what the player drawn as entity `id` holds, when their emote moves it. Every living
+    /// thing with something in its hands comes by here.
+    pub fn holds(&mut self, id: u32, held: &HumanoidRenderState<'_>) {
+        if let Some(a) = self.dressed(id) {
+            a.shown.holds(held);
+        }
+    }
+
+    /// Hides the items [`draw`](Self::draw) draws in their place.
+    pub fn hide(&mut self, id: u32, worn: &mut EquipmentRender) {
+        if let Some(a) = self.dressed(id) {
+            a.shown.hide(worn);
+        }
+    }
+
+    /// Draws the models and the moved items of the emote of the player drawn as `entity`.
+    pub fn draw(
+        &mut self,
+        entity: &EntityRenderState,
+        parts: &PosedParts,
+        slim: bool,
+        draw: &mut dyn BlockEntityDrawContext,
+    ) {
+        let now = self.ticks + f64::from(entity.partial);
+        let Some(a) = self.players.values_mut().find(|a| a.shown.entity == Some(entity.id) && a.shown.any()) else {
+            return;
+        };
+        let Some(m) = a.playing.moment(now) else { return };
+        let frame = play::Frame::new(&a.playing.anim, m);
+        a.shown.draw(&frame, &self.looks, entity, parts, slim, draw);
+    }
+
     /// Poses a player's body where their emote is, `partial` of a tick after the last one.
-    pub fn pose(&self, player: u128, partial: f32, pose: &mut PlayerBodyPose) {
-        let Some(active) = self.players.get(&player) else { return };
+    pub fn pose(&mut self, player: u128, entity: u32, partial: f32, pose: &mut PlayerBodyPose) {
+        let Some(active) = self.players.get_mut(&player) else { return };
         let Some(m) = active.playing.moment(self.ticks + f64::from(partial)) else { return };
         let frame = play::Frame::new(&active.playing.anim, m);
         // Every number is finite by now, and every part one that can be posed.
@@ -273,6 +328,7 @@ impl Game {
                 let _ = pose.set_bend(part, 0.0, t[BEND]);
             }
         }
+        active.shown.posed(entity, pose);
     }
 }
 

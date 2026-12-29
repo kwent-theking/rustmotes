@@ -4,7 +4,10 @@ pub mod anim;
 mod figure;
 mod game;
 pub mod json;
+pub mod jxl;
+mod layer;
 mod library;
+pub mod model;
 pub mod png;
 pub mod proto;
 mod ui;
@@ -18,12 +21,12 @@ mod reference_tests;
 use game::Game;
 use ui::{Page, Ui};
 use mod_api::*;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const ID: &str = "rustmotes";
 
 #[derive(Default)]
-struct Rustmotes(Mutex<Game>, Mutex<Ui>);
+struct Rustmotes(Arc<Mutex<Game>>, Mutex<Ui>);
 
 impl Rustmotes {
     fn game(&self) -> MutexGuard<'_, Game> {
@@ -109,6 +112,28 @@ impl Hooks for Rustmotes {
                 eprintln!("[rustmotes] {key}: {e}");
             }
         }
+    }
+
+    fn register_entity_layers(&self, _: &RegistrationContext, event: &mut RegisterEntityLayersEvent<'_>) {
+        for (model, slim) in [(PlayerModel::Wide, false), (PlayerModel::Slim, true)] {
+            let layer = layer::Layer { game: self.0.clone(), slim };
+            if let Err(e) = event.layers.add(LayerTarget::Player(model), Arc::new(layer)) {
+                eprintln!("[rustmotes] emotes' models are not drawn: {e}");
+            }
+        }
+    }
+
+    fn client_resources_reloaded(&self, _: &mut dyn ClientHost, _: &mut ClientResourcesReloadedEvent) {
+        self.game().reload();
+    }
+
+    fn get_arm_pose(&self, _: &dyn ClientHost, event: &mut GetArmPoseEvent<'_>) -> Option<ArmPose> {
+        self.game().holds(event.entity_id, event.humanoid);
+        None
+    }
+
+    fn render_worn_equipment(&self, _: &dyn ClientHost, event: &mut RenderWornEquipmentEvent<'_>) {
+        self.game().hide(event.entity.id, event.equipment);
     }
 
     fn client_player_logging_in(&self, _: &mut dyn ClientHost, event: &mut ClientPlayerLoggingInEvent) {
@@ -206,7 +231,7 @@ impl Hooks for Rustmotes {
     }
 
     fn set_player_pose(&self, _: &dyn ClientHost, event: &mut SetPlayerPoseEvent<'_>) {
-        self.game().pose(event.player_ref.uuid(), event.player.partial, event.pose);
+        self.game().pose(event.player_ref.uuid(), event.player.id, event.player.partial, event.pose);
     }
 
     fn register_client_commands(&self, _: &mut dyn ClientHost, event: &mut RegisterClientCommandsEvent<'_>) {
