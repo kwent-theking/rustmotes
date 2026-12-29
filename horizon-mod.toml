@@ -1,6 +1,6 @@
 id = "rustmotes"
 name = "Rustmotes"
-version = "0.1.1"
+version = "0.1.2"
 description = "Rustmotes is a mod that supports Emotecraft. Play emotes, and see the emotes of everyone on servers with Emotecraft."
 authors = ["kwent"]
 # A wasm mod: Rust in src/, built to mod.wasm by `cargo horizon-mod build --wasm` against the SDK build Cargo.toml pins, beside data/ and assets/.
@@ -9,5 +9,5 @@ side = "client"
 capabilities = ["registries"]
 
 [wasm]
-sha512 = "b2996a41c51f204ee3d1ba7192c069d85d8af956d4d568da60cea0bc1e658752cd7c00d95c45480505752a794614ebfc469e45a85470a2440b97a29c35a16956"
+sha512 = "6f6751593550df2e7180b8cf179a09c298568c6a91a22776d8091ac3db92ff79d09fdb04f07f140692278d79cedae1d6d42db41bfe88e98d0d24b29c06968116"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
