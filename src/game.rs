@@ -2,13 +2,14 @@
 
 use crate::anim::play::{self, Playing, Transform};
 use crate::anim::{BEND, Emote, POS, ROT, SCALE};
+use crate::layer::{Looks, Shown};
 use crate::library::{From, Library};
 use crate::proto::{self, Peer, Received};
 use crate::song::{Music, Singer, Song, Voice};
 use crate::wire::Writer;
 use mod_api::{
-    CameraType, ClientHost, EntityRef, HumanoidPart, Identifier, ModToast, PartPose, PlayerBodyPose, ServerboundPlayPacket,
-    Text,
+    BlockEntityDrawContext, CameraType, ClientHost, EntityRef, EntityRenderState, HumanoidPart, Identifier, ModToast,
+    PartPose, PlayerBodyPose, PosedParts, ServerboundPlayPacket, Text,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,11 +37,13 @@ struct Active {
     voice: Option<Voice>,
     /// The player in the world, once drawn.
     entity: Option<EntityRef>,
+    shown: Shown,
 }
 
 impl Active {
     fn new(playing: Playing, song: Option<Arc<Song>>, forced: bool) -> Self {
-        Self { playing, forced, voice: song.map(Voice::new), entity: None }
+        let shown = Shown::new(&playing.anim);
+        Self { playing, forced, voice: song.map(Voice::new), entity: None, shown }
     }
 }
 
@@ -55,6 +58,7 @@ pub struct Game {
     music: Music,
     /// The camera the player had before an emote, and the one Rustmotes gave it.
     camera: Option<(CameraType, CameraType)>,
+    looks: Looks,
 }
 
 pub enum Refused {
@@ -91,12 +95,18 @@ impl Game {
         self.camera = None;
     }
 
+    /// The game's own models may have changed.
+    pub fn reload(&mut self) {
+        self.looks.stale = true;
+    }
+
     pub fn has_server(&self) -> bool {
         matches!(self.server, Server::Has(_))
     }
 
     pub fn tick(&mut self, host: &mut dyn ClientHost) {
         self.greet(host);
+        self.looks.tick(host, self.players.values().map(|a| (&a.shown, &*a.playing.anim)));
         if host.is_paused() {
             return;
         }
@@ -285,9 +295,28 @@ impl Game {
         }
     }
 
+    /// Draws the models and the moved items of the emote of the player drawn as `entity`. Tells whether
+    /// it moves what the main and the other hand hold: those items it drew itself.
+    pub fn draw(
+        &mut self,
+        entity: &EntityRenderState,
+        parts: &PosedParts,
+        slim: bool,
+        draw: &mut dyn BlockEntityDrawContext,
+    ) -> [bool; 2] {
+        let now = self.ticks + f64::from(entity.partial);
+        let Some(a) = self.players.values_mut().find(|a| a.shown.entity == Some(entity.id) && a.shown.any()) else {
+            return [false; 2];
+        };
+        let Some(m) = a.playing.moment(now) else { return [false; 2] };
+        let frame = play::Frame::new(&a.playing.anim, m);
+        a.shown.draw(&frame, &self.looks, entity, parts, slim, draw);
+        a.shown.hands()
+    }
+
     /// Poses a player's body where their emote is, `partial` of a tick after the last one.
-    pub fn pose(&self, player: u128, partial: f32, pose: &mut PlayerBodyPose) {
-        let Some(active) = self.players.get(&player) else { return };
+    pub fn pose(&mut self, host: &dyn ClientHost, player: u128, entity: u32, partial: f32, pose: &mut PlayerBodyPose) {
+        let Some(active) = self.players.get_mut(&player) else { return };
         let Some(m) = active.playing.moment(self.ticks + f64::from(partial)) else { return };
         let frame = play::Frame::new(&active.playing.anim, m);
         // Every number is finite by now, and every part one that can be posed.
@@ -316,6 +345,10 @@ impl Game {
             if bends && t[BEND] != 0.0 {
                 let _ = pose.set_bend(part, 0.0, t[BEND]);
             }
+        }
+        active.shown.posed(entity, pose);
+        if let Some(e) = active.entity.filter(|_| active.shown.moves_items()) {
+            active.shown.hold(host, e);
         }
     }
 }

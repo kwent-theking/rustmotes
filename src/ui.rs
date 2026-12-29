@@ -15,6 +15,8 @@ const HEADER: f32 = 33.0;
 const FOOTER: f32 = 33.0;
 const ROW: f32 = 36.0;
 const GAP: f32 = 8.0;
+/// Emotecraft's library of emotes players share.
+const SITE: &str = "https://emotes.redlance.org/";
 const SMALL: f32 = 120.0;
 const WHITE: u32 = 0xFFFF_FFFF;
 const GREY: u32 = 0xFFA8_A8A8;
@@ -42,6 +44,7 @@ enum Hit {
     Go(Page),
     Close,
     Folder,
+    Site,
     SetKey,
     ClearKey,
 }
@@ -51,6 +54,7 @@ pub enum Todo {
     Close,
     Play(Arc<Emote>),
     Folder,
+    Site,
     Save,
     Rescan,
 }
@@ -162,7 +166,9 @@ impl Ui {
     /// A row of buttons centred at the bottom of the screen.
     fn footer(&mut self, d: &mut dyn DrawContext, mouse: [f32; 2], width: f32, buttons: &[(String, Hit)]) {
         let [w, h] = d.size();
-        let all = buttons.len() as f32 * (width + GAP) - GAP;
+        let n = buttons.len() as f32;
+        let width = width.min(((w - 8.0 + GAP) / n - GAP).floor());
+        let all = n * (width + GAP) - GAP;
         for (i, (text, hit)) in buttons.iter().enumerate() {
             let x = ((w - all) / 2.0).floor() + i as f32 * (width + GAP);
             self.button(d, mouse, [x, h - 26.0, width, 20.0], text, Some(*hit));
@@ -449,9 +455,12 @@ impl Ui {
         self.list(d, host, mouse, &game.library, before, view);
         self.draw_search(d, host, mouse);
         self.side_preview(d, host, mouse, &game.library, view[0]);
-        let buttons =
-            [(say(host, "gui.cancel"), Hit::Close), (say(host, "emotecraft.config"), Hit::Go(Page::Settings))];
-        self.footer(d, mouse, 150.0, &buttons);
+        let buttons = [
+            (say(host, "gui.cancel"), Hit::Close),
+            (say(host, "rustmotes.site"), Hit::Site),
+            (say(host, "emotecraft.config"), Hit::Go(Page::Settings)),
+        ];
+        self.footer(d, mouse, 120.0, &buttons);
     }
 
     fn guide(&self, d: &mut dyn DrawContext, text: &str, at: [f32; 2], width: f32) -> f32 {
@@ -610,6 +619,10 @@ impl Ui {
                 self.back(host);
                 true
             }
+            Hit::Site => {
+                self.todo.push(Todo::Site);
+                true
+            }
             Hit::Folder => {
                 self.todo.push(Todo::Folder);
                 true
@@ -755,6 +768,11 @@ pub fn run(todo: Todo, host: &mut dyn ClientHost, game: &mut Game) {
         Todo::Folder => {
             if !host.open_folder(ClientFolder::Data) {
                 eprintln!("[rustmotes] the emotes folder did not open");
+            }
+        }
+        Todo::Site => {
+            if !host.open_url(SITE) {
+                eprintln!("[rustmotes] {SITE} did not open");
             }
         }
         Todo::Save => game.library.save(host),

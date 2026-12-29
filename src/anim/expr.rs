@@ -293,6 +293,12 @@ impl Parser<'_> {
             let e = self.expr(0)?;
             return if self.eat(")") { Ok(e) } else { Err("a bracket is not closed".into()) };
         }
+        if self.eat("'") {
+            let from = self.at;
+            let end = self.s[from..].iter().position(|c| *c == b'\'').ok_or("a text is not closed")?;
+            self.at += end + 1;
+            return Ok(Expr::Str(String::from_utf8_lossy(&self.s[from..from + end]).into_owned()));
+        }
         match self.s.get(self.at) {
             Some(c) if c.is_ascii_digit() || *c == b'.' => {
                 let from = self.at;

@@ -5,7 +5,9 @@ mod figure;
 mod game;
 pub mod json;
 pub mod jxl;
+mod layer;
 mod library;
+pub mod model;
 pub mod png;
 pub mod proto;
 pub mod song;
@@ -20,12 +22,12 @@ mod reference_tests;
 use game::Game;
 use ui::{Page, Ui};
 use mod_api::*;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const ID: &str = "rustmotes";
 
 #[derive(Default)]
-struct Rustmotes(Mutex<Game>, Mutex<Ui>);
+struct Rustmotes(Arc<Mutex<Game>>, Mutex<Ui>);
 
 impl Rustmotes {
     fn game(&self) -> MutexGuard<'_, Game> {
@@ -117,6 +119,27 @@ impl Hooks for Rustmotes {
                 eprintln!("[rustmotes] {key}: {e}");
             }
         }
+    }
+
+    fn register_entity_layers(&self, _: &RegistrationContext, event: &mut RegisterEntityLayersEvent<'_>) {
+        for (model, slim) in [(PlayerModel::Wide, false), (PlayerModel::Slim, true)] {
+            let target = LayerTarget::Player(model);
+            let layer = layer::Layer { game: self.0.clone(), slim };
+            if let Err(e) = event.layers.add_with_stock(target.clone(), Arc::new(layer)) {
+                eprintln!("[rustmotes] emotes' models are not drawn: {e}");
+                continue;
+            }
+            // The layer draws them itself, moved by an emote or as the game would.
+            for hand in Hand::BOTH {
+                if let Err(e) = event.layers.hide(target.clone(), StockLayer::HeldItem(hand)) {
+                    eprintln!("[rustmotes] emotes do not move items: {e}");
+                }
+            }
+        }
+    }
+
+    fn client_resources_reloaded(&self, _: &mut dyn ClientHost, _: &mut ClientResourcesReloadedEvent) {
+        self.game().reload();
     }
 
     fn client_player_logging_in(&self, _: &mut dyn ClientHost, event: &mut ClientPlayerLoggingInEvent) {
@@ -213,10 +236,11 @@ impl Hooks for Rustmotes {
         self.screen(host, |ui, _| ui.typed(host, c))
     }
 
-    fn set_player_pose(&self, _: &dyn ClientHost, event: &mut SetPlayerPoseEvent<'_>) {
+    fn set_player_pose(&self, host: &dyn ClientHost, event: &mut SetPlayerPoseEvent<'_>) {
+        let entity = event.player_ref.entity();
         let mut game = self.game();
-        game.seen(event.player_ref.uuid(), event.player_ref.entity());
-        game.pose(event.player_ref.uuid(), event.player.partial, event.pose);
+        game.seen(event.player_ref.uuid(), entity);
+        game.pose(host, event.player_ref.uuid(), event.player.id, event.player.partial, event.pose);
     }
 
     fn register_client_commands(&self, _: &mut dyn ClientHost, event: &mut RegisterClientCommandsEvent<'_>) {

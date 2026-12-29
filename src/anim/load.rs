@@ -318,9 +318,10 @@ fn bedrock(root: &Json, key: &str, a: &Json) -> Result<Emote, String> {
         .map(|(name, m)| {
             let p = m.get("pivot").map(Json::items).unwrap_or(&[]);
             let at = |i: usize| p.get(i).and_then(Json::f32).unwrap_or(0.0);
-            (bone_name(name), Custom { pivot: [at(0), at(1), at(2)], model: vec![0] })
+            let model = crate::model::from_json(m).map_err(|why| format!("bone {name}: {why}"))?;
+            Ok((bone_name(name), Custom { pivot: [at(0), at(1), at(2)], model }))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     let parents = own("parents")
         .entries()
         .iter()
