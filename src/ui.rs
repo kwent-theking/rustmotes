@@ -196,7 +196,7 @@ impl Ui {
         let [w, h] = d.size();
         d.draw_menu_background([0.0, 0.0, w, h], true);
         let warning = match &game.server {
-            Server::Has(peer) if peer.takes_emotes() => None,
+            Server::Has(peer) if !peer.outdated() => None,
             Server::Has(_) => Some("emotecraft.different_server"),
             Server::Missing => Some("emotecraft.no_server"),
             _ => None,

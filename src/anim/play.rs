@@ -417,7 +417,8 @@ fn refit(anim: &Animation, c: &Channel, turns: bool, by: f32) -> Option<Channel>
     }
     // The first keyframe eases in and the last one out; a loop's seam eases into the one it returns to.
     let into = c.ends.partition_point(|end| *end <= anim.return_tick()).min(n - 1);
-    let last = if has_end(anim) { n - 2 } else { n - 1 };
+    // A last keyframe that only carries the seam's easing keeps it.
+    let last = if has_end(anim) || !anim.ease_before { n - 2 } else { n - 1 };
     if into + 1 >= last {
         return None;
     }

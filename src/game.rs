@@ -136,7 +136,7 @@ impl Game {
         match packet {
             Received::Config(peer) => {
                 let first = !self.has_server();
-                let old = !peer.takes_emotes();
+                let old = peer.outdated();
                 self.server = Server::Has(peer);
                 if first {
                     let (key, colour) = if old {
@@ -190,8 +190,10 @@ impl Game {
         if !may_play(host) {
             return Err(Refused::Moving);
         }
-        if self.has_server() {
-            match proto::play(emote, 0.0, self.named()) {
+        if let Server::Has(peer) = &self.server
+            && peer.takes_emotes()
+        {
+            match proto::play(peer, emote, 0.0, self.named()) {
                 Some(bytes) => {
                     if let Err(e) = send(host, proto::CHANNEL, &bytes) {
                         eprintln!("[rustmotes] the emote was not sent: {e:?}");
@@ -211,8 +213,8 @@ impl Game {
         let Some(a) = self.players.get(&self.me).filter(|a| !a.forced) else { return false };
         let id = a.playing.anim.id;
         self.players.remove(&self.me);
-        if self.has_server() {
-            if let Err(e) = send(host, proto::CHANNEL, &proto::stop(id, self.named())) {
+        if let Server::Has(peer) = &self.server {
+            if let Err(e) = send(host, proto::CHANNEL, &proto::stop(peer, id, self.named())) {
                 eprintln!("[rustmotes] the stop was not sent: {e:?}");
             }
         }
