@@ -144,8 +144,6 @@ pub struct Emote {
     pub anim: Arc<Animation>,
     /// The song packet of an emote that came with music, as it came.
     pub song: Option<Arc<[u8]>>,
-    /// The tick its file says a still of it looks best at.
-    pub still: Option<f32>,
 }
 
 impl Emote {

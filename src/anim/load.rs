@@ -76,7 +76,6 @@ fn finish(info: &Json, fallback: &str, mut anim: Animation) -> Emote {
         author: plain_text(info.get("author")),
         anim: Arc::new(anim),
         song: None,
-        still: None,
     }
 }
 
@@ -189,7 +188,7 @@ fn emotecraft(root: &Json, file: &str) -> Result<Emote, String> {
         customs: Vec::new(),
         parents: Vec::new(),
     };
-    Ok(Emote { still: num("previewTick"), ..finish(root, file, anim) })
+    Ok(finish(root, file, anim))
 }
 
 /// Where a part's x, y and z rest, which an emote file counts from.

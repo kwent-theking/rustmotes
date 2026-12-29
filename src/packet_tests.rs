@@ -30,3 +30,29 @@ fn built_ins_can_be_sent() {
         assert!(worst < 0.5, "{path:?} is off by {worst}");
     }
 }
+
+/// What emotes cost: `cargo test --release -- --ignored --nocapture cost`.
+#[test]
+#[ignore]
+fn cost() {
+    use std::time::Instant;
+    for name in ["cat", "waving", "lets_groove", "rock_paper_scissors"] {
+        let text = std::fs::read_to_string(format!("src/emotes/{name}.json")).unwrap();
+        let emote = load::from_json(&text, "x").unwrap().remove(0);
+        let start = Instant::now();
+        let mut sum = 0.0;
+        for i in 0..100_000 {
+            let Some(m) = play::moment(&emote.anim, i as f32 * 0.37 % emote.anim.length) else { continue };
+            let frame = play::Frame::new(&emote.anim, m);
+            sum += (0..play::BONES.len()).map(|b| frame.bone(b, play::IDENTITY)[0]).sum::<f32>();
+        }
+        let pose = start.elapsed().as_secs_f64() / 100_000.0;
+        let start = Instant::now();
+        let sent = proto::play(&emote, 0.0, Some(7)).unwrap();
+        let write = start.elapsed();
+        let start = Instant::now();
+        let _ = std::hint::black_box(proto::read(&sent));
+        let read = start.elapsed();
+        println!("{name}: {:.2} us a player a frame, {} bytes, sent in {write:?}, read in {read:?} ({sum})", pose * 1e6, sent.len());
+    }
+}

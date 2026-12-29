@@ -133,15 +133,24 @@ pub fn bezier(t: f32, seconds: f32, start: f32, end: f32, left: [f32; 2], right:
         let k = 1.0 - s;
         k * k * k * p[0] + 3.0 * k * k * s * p[1] + 3.0 * k * s * s * p[2] + s * s * s * p[3]
     };
-    // With both handles held inside the keyframe, time only runs forwards: halve towards it.
+    // With both handles held inside the keyframe, time only runs forwards: step along the slope
+    // towards it, and halve what is left when a step would leave it.
     let (mut low, mut high) = (0.0f32, 1.0f32);
+    let mut s = t;
     for _ in 0..18 {
-        let mid = (low + high) / 2.0;
-        if at(x, mid) < t {
-            low = mid;
-        } else {
-            high = mid;
+        let off = at(x, s) - t;
+        if off.abs() < 1e-5 {
+            break;
         }
+        if off < 0.0 {
+            low = s;
+        } else {
+            high = s;
+        }
+        let k = 1.0 - s;
+        let slope = 3.0 * (k * k * x[1] + 2.0 * k * s * (x[2] - x[1]) + s * s * (1.0 - x[2]));
+        let next = s - off / slope;
+        s = if next > low && next < high { next } else { (low + high) / 2.0 };
     }
-    at(y, (low + high) / 2.0)
+    at(y, s)
 }

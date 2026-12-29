@@ -6,6 +6,9 @@ and see the emotes of everyone else on servers that have Emotecraft, whether the
 ## What it does
 
 - Open the emote wheel with **N** and pick an emote. Your camera turns so you can watch it.
+  (Horizon's own emotes are on **B**. You can change both keys in Controls.)
+- It comes with Emotecraft's 15 emotes and one of its own: Cat.
+- Give any emote its own key, or change the wheel, under **All Emotes**, then **Config Emotes**.
 - When you join a server, Rustmotes tells you if it has Emotecraft. If it does, everyone with Rustmotes or
   Emotecraft sees your emotes, and you see theirs. The server needs nothing new: its normal Emotecraft
   plugin or mod is enough.
@@ -27,7 +30,7 @@ and see the emotes of everyone else on servers that have Emotecraft, whether the
 
 ## Credits
 
-Emotecraft is by KosmX and is maintained by dima_dencep and ZigyTheBird. Its emotes are by Kale Ko, KosmX,
+Emotecraft is by KosmX and is maintained by dima_dencep and ZigyTheBird. The emotes it comes with are by Kale Ko, KosmX,
 ZigyTheBird, BoBkiNN and others. Rustmotes isn't made by the Emotecraft team.
 
 Rustmotes is under the GNU General Public License, version 3. [NOTICES.md](NOTICES.md) lists what it builds on.

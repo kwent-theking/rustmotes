@@ -125,7 +125,7 @@ const EDGE: u32 = 0x55FF_FFFF;
 /// The emote at the moment a preview shows: still in its middle, moving from there under the pointer.
 fn preview(emote: &Emote, moving: Option<u64>) -> Option<Moment> {
     let anim = &emote.anim;
-    let tick = emote.still.unwrap_or_else(|| anim.preview_tick()) + moving.unwrap_or(0) as f32 / 50.0;
+    let tick = anim.preview_tick() + moving.unwrap_or(0) as f32 / 50.0;
     // An emote that ends plays again.
     let tick = if anim.repeats() { tick } else { tick % anim.length.max(1.0) };
     play::moment(anim, tick)

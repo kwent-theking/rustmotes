@@ -1,5 +1,5 @@
-//! Prints emotes as the real PlayerAnimationLibrary does, to compare the two
-//! : set `RUSTMOTES_REF` to emote files, `RUSTMOTES_TICKS` to its output
+//! Prints an emote's poses, to compare them with the real PlayerAnimationLibrary's.
+//! `RUSTMOTES_REF` names the emote files and `RUSTMOTES_TICKS` that library's output.
 use crate::anim::{codec, load, play, play::Frame, read_animation};
 use crate::wire::Writer;
 

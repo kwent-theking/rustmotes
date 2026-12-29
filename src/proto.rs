@@ -215,7 +215,7 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
         },
         FILE => anim.map(|(_, anim)| {
             let [name, description, author] = texts;
-            Received::Offer { emote: Emote { name, description, author, anim, song, still: None }, icon }
+            Received::Offer { emote: Emote { name, description, author, anim, song }, icon }
         }),
         REMOVE => Some(Received::Withdraw(removed)),
         _ => None,
