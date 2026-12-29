@@ -9,5 +9,5 @@ side = "client"
 capabilities = ["registries"]
 
 [wasm]
-sha512 = "9bb6f5a18e476db9d76142b5213b05dad749894f9b3abd891ca41ae5d1271fcab368cedf6ccf10768349ec09dedca63ee80ab2e0d33a5bed0da5b5e2e399a146"
+sha512 = "98969fdcf79973e363cdd3f595c9a2bfefcd2a265b5d5df160f66aa3e3abec1207afff84f21eb927de1f81ffb29748e44d616f4ef74a6aa2c3b57dc255a6e7f4"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

@@ -757,11 +757,18 @@ fn person(
     }
 }
 
+fn close(host: &mut dyn ClientHost) {
+    host.mod_screen_close(crate::ID);
+    // The game takes the pointer back as the screen closes, but only while its window is focused. Someone who
+    // switched windows first would return to a free pointer in the world, so this asks again for that moment.
+    host.set_mouse_grabbed(true);
+}
+
 pub fn run(todo: Todo, host: &mut dyn ClientHost, game: &mut Game) {
     match todo {
-        Todo::Close => host.mod_screen_close(crate::ID),
+        Todo::Close => close(host),
         Todo::Play(emote) => {
-            host.mod_screen_close(crate::ID);
+            close(host);
             // The game told the player why, if it did not play.
             let _ = game.play(host, &emote);
         }
