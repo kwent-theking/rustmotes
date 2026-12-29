@@ -1,11 +1,13 @@
 //! Rustmotes: a Horizon mod that supports Emotecraft. It plays Emotecraft's emotes, and speaks to
 //! servers that have Emotecraft's plugin or mod, so Horizon and Java players see each other's.
 pub mod anim;
+mod figure;
 mod game;
 pub mod json;
 mod library;
 pub mod png;
 pub mod proto;
+mod ui;
 pub mod wire;
 
 #[cfg(test)]
@@ -14,25 +16,50 @@ mod packet_tests;
 mod reference_tests;
 
 use game::Game;
+use ui::{Page, Ui};
 use mod_api::*;
 use std::sync::{Mutex, MutexGuard};
 
 const ID: &str = "rustmotes";
 
 #[derive(Default)]
-struct Rustmotes(Mutex<Game>);
+struct Rustmotes(Mutex<Game>, Mutex<Ui>);
 
 impl Rustmotes {
     fn game(&self) -> MutexGuard<'_, Game> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Hands an input to Rustmotes' own screen, if that is the one open.
+    fn screen(&self, host: &dyn ClientHost, input: impl FnOnce(&mut Ui, &mut Game)) -> Flow {
+        if host.mod_screen() != Some(ID) {
+            return Flow::Continue;
+        }
+        let mut ui = self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        input(&mut ui, &mut self.game());
+        Flow::Cancel
+    }
+}
+
+/// The sound a button makes.
+fn click(host: &dyn ClientHost) {
+    host.play_local_sound(&SoundPlay::ui("minecraft:ui.button.click"), 0);
+}
+
+fn is_wheel_key(host: &dyn ClientHost, key: &str) -> bool {
+    host.mod_key(ID, "wheel").is_some_and(|(k, _)| k == key)
+}
+
+/// Whether the wheel is open only while its key is held.
+fn holds(host: &dyn ClientHost) -> bool {
+    host.setting_choice("close_wheel") == Some(1)
 }
 
 #[mod_api::horizon_mod]
 impl Hooks for Rustmotes {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         for (id, key, label) in [
-            ("wheel", "key.keyboard.b", "key.emotecraft.fastchoose"),
+            ("wheel", "key.keyboard.n", "key.emotecraft.fastchoose"),
             ("stop", "key.keyboard.unknown", "key.emotecraft.stop"),
         ] {
             r.register_key_mapping(
@@ -105,6 +132,77 @@ impl Hooks for Rustmotes {
         if host.consume_click(ID, "stop") {
             game.stop(host);
         }
+        let mut ui = self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if host.consume_click(ID, "wheel") && host.mod_screen_open(ID) {
+            ui.open(host, Page::Wheel);
+        }
+        for todo in std::mem::take(&mut ui.todo) {
+            ui::run(todo, host, &mut game);
+        }
+    }
+
+    fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
+        if event.action == KeyAction::Press && host.playing() {
+            let mut game = self.game();
+            let id = game.library.keys.iter().find(|(k, _)| k == event.key).map(|(_, id)| *id);
+            if let Some(emote) = id.and_then(|id| game.library.get(id)).map(|e| e.emote.clone()) {
+                // Emotecraft says nothing either when the player is moving.
+                let _ = game.play(host, &emote);
+            }
+        }
+    }
+
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        let mouse = event.screen.mouse;
+        self.screen(host, |ui, game| ui.draw(&mut *event.draw, host, mouse, game));
+    }
+
+    fn screen_mouse_button_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+    ) -> Flow {
+        let (at, button, modifiers) = (event.screen.mouse, event.button, event.modifiers);
+        self.screen(host, |ui, game| ui.mouse_pressed(host, &mut game.library, at, button, modifiers))
+    }
+
+    fn screen_mouse_button_released_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
+    ) -> Flow {
+        let button = event.button;
+        self.screen(host, |ui, _| ui.mouse_released(button))
+    }
+
+    fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
+        let (at, button) = (event.screen.mouse, event.button);
+        self.screen(host, |ui, _| ui.mouse_dragged(host, at, button))
+    }
+
+    fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
+        let (at, by) = (event.screen.mouse, event.scroll[1]);
+        self.screen(host, |ui, _| ui.scrolled(at, by))
+    }
+
+    fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
+        let (key, modifiers, repeat) = (event.key, event.modifiers, event.repeat);
+        self.screen(host, |ui, game| {
+            // The key that opened the wheel still repeats while it is held.
+            if !(repeat && is_wheel_key(host, key)) {
+                ui.key_pressed(host, &mut game.library, key, modifiers);
+            }
+        })
+    }
+
+    fn screen_key_released_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyReleasedPreEvent<'_>) -> Flow {
+        let key = event.key;
+        self.screen(host, |ui, game| ui.key_released(host, &game.library, key))
+    }
+
+    fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
+        let c = event.c;
+        self.screen(host, |ui, _| ui.typed(host, c))
     }
 
     fn set_player_pose(&self, _: &dyn ClientHost, event: &mut SetPlayerPoseEvent<'_>) {

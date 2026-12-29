@@ -5,7 +5,7 @@ and see the emotes of everyone else on servers that have Emotecraft, whether the
 
 ## What it does
 
-- Open the emote wheel with **B** and pick an emote. Your camera turns so you can watch it.
+- Open the emote wheel with **N** and pick an emote. Your camera turns so you can watch it.
 - When you join a server, Rustmotes tells you if it has Emotecraft. If it does, everyone with Rustmotes or
   Emotecraft sees your emotes, and you see theirs. The server needs nothing new: its normal Emotecraft
   plugin or mod is enough.

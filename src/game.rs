@@ -276,7 +276,7 @@ impl Game {
     }
 }
 
-fn part_pose(t: Transform, at: [f32; 3], y_rot: f32) -> PartPose {
+pub fn part_pose(t: Transform, at: [f32; 3], y_rot: f32) -> PartPose {
     let mut p = PartPose::default();
     [p.x, p.y, p.z] = [t[POS] + at[0], at[1] - t[POS + 1], t[POS + 2] + at[2]];
     [p.x_rot, p.y_rot, p.z_rot] = [t[ROT], t[ROT + 1] + y_rot, t[ROT + 2]];
