@@ -36,7 +36,8 @@ impl Rustmotes {
 
     /// Hands an input to Rustmotes' own screen, if that is the one open.
     fn screen(&self, host: &dyn ClientHost, input: impl FnOnce(&mut Ui, &mut Game)) -> Flow {
-        if host.mod_screen() != Some(ID) {
+        // The question about opening the website lies over the menu, which would show through and take its keys.
+        if host.mod_screen() != Some(ID) || host.observed_screen_id().is_some_and(|s| s.id == "link_prompt") {
             return Flow::Continue;
         }
         let mut ui = self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
