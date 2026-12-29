@@ -56,3 +56,32 @@ fn cost() {
         println!("{name}: {:.2} us a player a frame, {} bytes, sent in {write:?}, read in {read:?} ({sum})", pose * 1e6, sent.len());
     }
 }
+
+/// The cat eases in and never jumps, its loop's seam included.
+#[test]
+fn the_cat_is_smooth() {
+    let emote = load::from_json(include_str!("emotes/cat.json"), "x").unwrap().remove(0);
+    let pose = |t: f32| {
+        let frame = play::Frame::new(&emote.anim, play::moment(&emote.anim, t).unwrap());
+        (0..play::BONES.len()).map(|b| frame.bone(b, play::IDENTITY)).collect::<Vec<_>>()
+    };
+    let steps = (emote.anim.length * 2.2 * 4.0) as i32;
+    let mut speeds: Vec<f32> = Vec::new();
+    let mut before = pose(0.0);
+    let mut last = vec![[0.0f32; 10]; before.len()];
+    for i in 1..steps {
+        let now = pose(i as f32 / 4.0);
+        for (b, (n, p)) in now.iter().zip(&before).enumerate() {
+            for c in 0..10 {
+                let speed = (n[c] - p[c]) * 4.0;
+                let jolt = (speed - last[b][c]).abs();
+                assert!(speed.abs() < 0.12, "bone {b} channel {c} moves {speed} at {}", i as f32 / 4.0);
+                assert!(jolt < 0.02, "bone {b} channel {c} jolts {jolt} at {}", i as f32 / 4.0);
+                last[b][c] = speed;
+                speeds.push(speed.abs());
+            }
+        }
+        before = now;
+    }
+    println!("fastest {}", speeds.iter().copied().fold(0.0, f32::max));
+}

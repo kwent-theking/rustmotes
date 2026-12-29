@@ -1,44 +1,81 @@
-"""Writes src/emotes/cat.json. Run from the repository's top folder."""
-import json
-moves=[]
-def k(t,ease='EASEINOUTSINE',**parts): 
-    for p,v in parts.items(): moves.append({"tick":t,"easing":ease,"turn":0,p:v})
-L=104
-R=lambda pitch,yaw,roll,bend:{"pitch":pitch,"yaw":yaw,"roll":roll,"bend":bend}
-# paws up in front of the cheeks, mirrored
-def paw(side,t,pitch,yaw,roll,bend,ease='EASEINOUTSINE'):
-    s=1 if side=='r' else -1
-    k(t,ease,**{('rightArm' if side=='r' else 'leftArm'):R(pitch,s*yaw,s*roll,bend)})
-up=(-62,-22,0,-108); down=(-48,-22,0,-62)
-paw('r',0,*up); paw('l',0,*up)
-# knead: one paw beckons after the other, four times
-for i in range(4):
-    a,b=('r','l') if i%2==0 else ('l','r')
-    t=i*10
-    paw(a,t,*up); paw(a,t+5,*down); paw(a,t+10,*up)
-paw('r',40,*up); paw('l',40,*up)
-for i in range(5):
-    k(i*10,head={"pitch":6 if i%2 else 0,"yaw":0,"roll":(14 if i%4==1 else -14 if i%4==3 else 0)})
-    k(i*10,torso={"pitch":0,"yaw":0,"roll":(5 if i%4==1 else -5 if i%4==3 else 0)})
-    k(i*10,body={"x":(0.05 if i%4==1 else -0.05 if i%4==3 else 0),"y":0,"z":0,"pitch":0,"yaw":0,"roll":0})
-# washes its face with the right paw
-paw('l',48,-20,-4,0,-40)
+"""Writes src/emotes/cat.json. Run from the repository's top folder.
+
+Every channel is keyed only where it turns around, and eased with a sine, so nothing stops or
+snaps halfway. Elbows and the head trail the arms by a few ticks.
+"""
+import json, math
+
+IN = 24     # ticks to ease into the first pose
+ROUND = 320 # one loop, 16 seconds
+KNEAD = 48  # one paw down and up again
+WASH = 40   # one stroke over the face and back
+keys = {}
+
+def key(part, channel, tick, value):
+    keys.setdefault((part, channel), []).append((tick, value))
+
+def arm(side, tick, pitch, yaw, bend, roll=0):
+    s = 1 if side == "right" else -1
+    key(side + "Arm", "pitch", tick, pitch)
+    key(side + "Arm", "yaw", tick, s * yaw)
+    key(side + "Arm", "roll", tick, s * roll)
+    key(side + "Arm", "bend", tick + 3, bend)
+
+def head(tick, pitch, yaw, roll):
+    for channel, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
+        key("head", channel, tick + 4, value)
+
+UP, DOWN = (-62, -22, -100), (-44, -20, -60)
+
+# It kneads: three slow rounds, one paw after the other.
 for i in range(3):
-    t=48+i*8
-    paw('r',t,-104,-38,0,-92); paw('r',t+4,-84,-34,0,-104)
-    k(t,head={"pitch":16,"yaw":-8,"roll":16}); k(t+4,head={"pitch":24,"yaw":-14,"roll":22})
-paw('r',72,-104,-38,0,-92)
-k(72,head={"pitch":16,"yaw":-8,"roll":16})
-# and meows at the sky
-paw('r',80,14,0,8,-14,'EASEOUTBACK'); paw('l',80,14,0,8,-14,'EASEOUTBACK')
-k(80,'EASEOUTBACK',head={"pitch":-34,"yaw":0,"roll":0})
-k(83,head={"pitch":-28,"yaw":0,"roll":0}); k(86,head={"pitch":-36,"yaw":0,"roll":0}); k(92,head={"pitch":-32,"yaw":0,"roll":0})
-paw('r',92,14,0,8,-14); paw('l',92,14,0,8,-14)
-k(72,body={"x":0,"y":0,"z":0,"pitch":0,"yaw":0,"roll":0}); k(78,body={"x":0,"y":-0.06,"z":0,"pitch":0,"yaw":0,"roll":0}); 
-k(82,'EASEOUTBACK',body={"x":0,"y":0.03,"z":0,"pitch":0,"yaw":0,"roll":0}); k(92,body={"x":0,"y":0,"z":0,"pitch":0,"yaw":0,"roll":0})
-paw('r',L,*up); paw('l',L,*up)
-k(L,head={"pitch":0,"yaw":0,"roll":0}); k(L,torso={"pitch":0,"yaw":0,"roll":0})
-d={"version":3,"name":{"translate":"rustmotes.emote.cat.name"},"author":"Rustmotes","description":{"translate":"rustmotes.emote.cat.description"},
-"uuid":"ca7ca7ca-0000-4e0e-8e0e-c47c47c47c47",
-"emote":{"isLoop":"true","returnTick":0,"beginTick":0,"endTick":L,"stopTick":L,"previewTick":5,"degrees":True,"moves":moves}}
-json.dump(d,open('src/emotes/cat.json','w'),indent=1)
+    t = i * KNEAD
+    arm("right", t, *UP); arm("right", t + KNEAD // 2, *DOWN)
+    arm("left", t, *DOWN); arm("left", t + KNEAD // 2, *UP)
+    head(t, 5, 0, -7); head(t + KNEAD // 2, 5, 0, 7)
+    key("body", "yaw", t, -3); key("body", "yaw", t + KNEAD // 2, 3)
+
+# It washes its face with the right paw while the left one sinks.
+start = 3 * KNEAD + 20
+arm("left", start, -28, -8, -44)
+for i in range(2):
+    t = start + i * WASH
+    arm("right", t, -104, -40, -90); arm("right", t + WASH // 2, -80, -34, -112)
+    head(t, 12, -7, 12); head(t + WASH // 2, 18, -11, 17)
+key("body", "yaw", start + WASH, -5)
+arm("left", start + WASH, -32, -8, -50)
+
+# It stretches its neck and meows.
+meow = start + 2 * WASH + 24
+arm("right", meow, -14, -2, -26, 6); arm("left", meow, -14, -2, -26, 6)
+head(meow, -24, 0, 0)
+key("body", "yaw", meow + 4, 0)
+assert meow + 40 <= ROUND, meow
+
+# "degrees" is not for bends: those are always in radians.
+moves = []
+fastest = 0
+for (part, channel), points in keys.items():
+    points.sort()
+    if points[0][0] > 0:
+        # Easing in ends at beginTick, so every channel has to be in place by then.
+        points.insert(0, (0, points[0][1]))
+    assert points[-1][0] < ROUND
+    ring = points + [(points[0][0] + ROUND, points[0][1])]
+    for (a, v), (b, w) in zip(ring, ring[1:]):
+        speed = math.pi / 2 * abs(w - v) / (b - a) * 20
+        if speed > fastest:
+            fastest, where = speed, (part, channel, a)
+    moves += [{"tick": IN + t, "easing": "EASEINOUTSINE", "turn": 0, part: {channel: round(math.radians(v), 4) if channel == "bend" else v}} for t, v in points]
+moves.sort(key=lambda m: m["tick"])
+print(f"fastest turn: {fastest:.0f} degrees a second, {where}")
+json.dump({
+    "version": 3,
+    "name": {"translate": "rustmotes.emote.cat.name"},
+    "author": "Rustmotes",
+    "description": {"translate": "rustmotes.emote.cat.description"},
+    "uuid": "ca7ca7ca-0000-4e0e-8e0e-c47c47c47c47",
+    # The game goes back to the tick before returnTick.
+    "emote": {"isLoop": "true", "returnTick": IN + 1, "beginTick": IN, "endTick": IN + ROUND,
+              "stopTick": IN + ROUND, "degrees": True, "moves": moves},
+}, open("src/emotes/cat.json", "w"), indent=1)
