@@ -3,6 +3,7 @@
 pub mod codec;
 pub mod easing;
 pub mod expr;
+pub mod legacy;
 pub mod load;
 pub mod play;
 
