@@ -215,6 +215,11 @@ impl Shown {
             anim.bones.iter().any(|(n, b)| n == name && b.iter().any(|c| !c.is_empty()))
                 || anim.parents.iter().any(|(c, _)| c == name)
         };
+        let scales_arm = |i: usize| {
+            let name = play::BONES[i];
+            anim.bone(name).is_some_and(|b| b[SCALE..SCALE + 3].iter().any(|c| !c.is_empty()))
+                || anim.parents.iter().any(|(c, _)| c == name)
+        };
         let look = anim.customs.iter().any(|(_, c)| c.has_model()).then(|| {
             let mut h = DefaultHasher::new();
             anim.customs.iter().for_each(|(_, c)| c.model.hash(&mut h));
@@ -222,7 +227,12 @@ impl Shown {
         });
         Self {
             look,
-            items: [moves(play::RIGHT_ITEM), moves(play::LEFT_ITEM)],
+            // A PAL hand follows its scaled arm but the held item keeps its own scale:
+            // this requires the emote's hand anchor even if no item bone is animated.
+            items: [
+                moves(play::RIGHT_ITEM) || scales_arm(play::RIGHT_ARM),
+                moves(play::LEFT_ITEM) || scales_arm(play::LEFT_ARM),
+            ],
             entity: None,
             rest: [PartPose::default(); 6],
             held: None,
@@ -266,15 +276,6 @@ impl Shown {
         self.held = Some(hands);
     }
 
-    /// The hands whose items the emote moves, the main one first.
-    pub fn hands(&self) -> [bool; 2] {
-        match (&self.held, self.main_left) {
-            (None, _) => [false; 2],
-            (_, false) => self.items,
-            (_, true) => [self.items[1], self.items[0]],
-        }
-    }
-
     pub fn draw(
         &mut self,
         frame: &Frame<'_>,
@@ -283,13 +284,14 @@ impl Shown {
         parts: &PosedParts,
         slim: bool,
         draw: &mut dyn BlockEntityDrawContext,
-    ) {
+    ) -> [bool; 2] {
         let held = self.held.as_ref().filter(|_| self.moves_items());
         let made = self.look.and_then(|k| looks.made.get(&k));
         let shows = |p: HumanoidPart| parts.get(p).filter(|p| p.visible);
         if (held.is_none() && made.is_none()) || !draw.model_frame() {
-            return;
+            return [false; 2];
         }
+        let mut handled = if held.is_some() { self.items } else { [false; 2] };
         for (i, look) in made.iter().flat_map(|m| m.looks.iter().enumerate()) {
             if matches!(look, Look::Nothing) || shows(HumanoidPart::Body).is_none() {
                 continue;
@@ -311,11 +313,16 @@ impl Shown {
                 if whole(&steps) {
                     draw.push();
                     walk(&steps, draw);
-                    draw.item(&stack, context, Some(entity.yaw), entity.id as i32 + order);
+                    if !draw.item(&stack, context, Some(entity.yaw), entity.id as i32 + order) {
+                        // The custom submission was rejected: let Horizon draw the stock item.
+                        handled[arm] = false;
+                    }
                     draw.pop();
                 }
             }
         }
+        if self.main_left { handled.reverse(); }
+        handled
     }
 
     /// `MinecraftCustomBone.translateToBone`: the way from the model's root to bone `i`.
@@ -540,6 +547,21 @@ mod tests {
         close(of(moved), [0.0, 23.016, -3.0]);
     }
 
+
+    #[test]
+    fn scaling_an_arm_moves_its_hand_without_stretching_its_held_item() {
+        let anim = emote(r#""bones": {"right_arm": {"scale": [2, 2, 2]}}"#);
+        assert_eq!(Shown::new(&anim).items, [true, false]);
+        let parent = emote(r#""bones": {"torso": {"scale": [2, 2, 2]}}, "parents": {"left_arm": "torso"}"#);
+        assert_eq!(Shown::new(&parent).items, [false, true]);
+        let mut arm = pose([-5.0, 2.0, 0.0, 0.0, 0.0, 0.0]);
+        [arm.x_scale, arm.y_scale, arm.z_scale] = [2.0; 3];
+        let m = matrix(&item_steps(&arm, false, false, 0.0, &IDENTITY));
+        for col in m.c {
+            assert!((col[0].hypot(col[1]).hypot(col[2]) - 1.0).abs() < 1e-5);
+        }
+        assert!((m.t[1] - 21.75).abs() < 1e-4);
+    }
     #[test]
     fn holds_items_as_the_game_does() {
         let arm = pose([-5.0, 2.0, 0.0, 0.0, 0.0, 0.0]);

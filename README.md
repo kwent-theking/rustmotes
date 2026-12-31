@@ -28,6 +28,19 @@ and see the emotes of everyone else on servers that have Emotecraft, whether the
 - Songs that are too long to send play only for you. A server takes about 30 KB from a player at once.
 - Capes and elytra follow the body, but emotes don't move them by themselves.
 
+## Nightly compatibility
+
+Version 0.1.4 targets Horizon's 31 December 2026 Nightly, build
+`b7fad5b4222906033b3a3621924169e9256b1eee`. It restores your camera if you leave mid-emote,
+ignores accidental clicks while the wheel opens, and clears the cached entity when a remote
+player disappears so their emote isn't drawn or heard on an unrelated player.
+
+This release also fixes scaled bone rotations, stretched held items, body/limb transitions, hold-last-frame animations,
+mirrored skin previews, and the order of imported time keyframes. It also keeps compact
+settings controls separate, avoids selecting stale entries after page/scroll changes, and
+refreshes edited icons when rescanning the emote library. It also keeps the wheel instructions
+from covering the keybind controls with longer translations at the minimum GUI size.
+
 ## Building
 
 `cargo horizon-mod build --wasm` writes `target/horizon-mod/rustmotes.hmod`.

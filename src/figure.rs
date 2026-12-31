@@ -105,6 +105,24 @@ fn faces(part: &Part, grow: f32, skin: [f32; 2], slim: bool, bend: f32, out: &mu
     }
 }
 
+/// The direction of the outside of a transformed face. Odd reflections reverse the winding
+/// of a quad, but its outer side (and skin face) still faces the same direction on the model.
+fn visible_normal(at: &[V3; 4], mirrored: bool) -> Option<(V3, f32)> {
+    if !at.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let side = |a: V3, b: V3| [0, 1, 2].map(|i| b[i] - a[i]);
+    let (a, b) = (side(at[0], at[1]), side(at[1], at[2]));
+    let mut n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    if mirrored { n = n.map(|v| -v); }
+    let long = n[0].hypot(n[1]).hypot(n[2]);
+    (long.is_finite() && long >= 1e-4 && n[2] < 0.0).then_some((n, long))
+}
+
+fn mirrored(p: &PartPose) -> bool {
+    p.x_scale.is_sign_negative() ^ p.y_scale.is_sign_negative() ^ p.z_scale.is_sign_negative()
+}
+
 /// How a figure stands: its middle and size on the screen, and which way it looks.
 pub struct Stand {
     pub at: [f32; 2],
@@ -131,6 +149,7 @@ pub fn draw(
     for p in &PARTS {
         let t = pose(p.bone);
         let own = part_pose(t, p.pivot, 0.0);
+        let reflected = mirrored(&root) ^ mirrored(&own);
         for (grow, skin) in [(0.0, p.skin), (p.grow, p.over)] {
             sides.clear();
             faces(p, grow, skin, slim, t[BEND], &mut sides);
@@ -141,21 +160,18 @@ pub fn draw(
                     let v = place(&root, [v[0], v[1] - 12.0, v[2]]);
                     turn(turn([v[0], v[1] + 4.0, v[2]], 1, stand.yaw), 0, stand.pitch)
                 });
-                let side = |a: V3, b: V3| [0, 1, 2].map(|i| b[i] - a[i]);
-                let (a, b) = (side(at[0], at[1]), side(at[1], at[2]));
-                let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-                let long = n.iter().map(|v| v * v).sum::<f32>().sqrt();
                 // Away from the viewer, who looks along z.
-                if long < 1e-4 || n[2] >= 0.0 {
-                    continue;
-                }
+                let Some((n, long)) = visible_normal(&at, reflected) else { continue };
                 let light = 0.55 + 0.45 * ((-n[2] * 0.8 - n[1] * 0.5 - n[0] * 0.2) / long).clamp(0.0, 1.0);
                 let l = (light * 255.0) as u32;
                 let tint = 0xFF00_0000 | l << 16 | l << 8 | l;
-                let depth = at.iter().map(|v| v[2]).sum::<f32>();
+                let depth = at.iter().map(|v| v[2] / 4.0).sum::<f32>();
+                let projected = at.map(|v| [stand.at[0] + v[0] * scale, stand.at[1] + v[1] * scale]);
+                if !depth.is_finite() || !projected.iter().flatten().all(|v| v.is_finite()) {
+                    continue;
+                }
                 let mut corners = [GuiTexturedVertex::default(); 4];
-                for (c, (v, uv)) in corners.iter_mut().zip(at.iter().zip(f.uv)) {
-                    let on = [stand.at[0] + v[0] * scale, stand.at[1] + v[1] * scale];
+                for (c, (on, uv)) in corners.iter_mut().zip(projected.into_iter().zip(f.uv)) {
                     *c = GuiTexturedVertex::new(on, uv, tint);
                 }
                 all.push((depth, corners));
@@ -165,4 +181,26 @@ pub fn draw(
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let triangles: Vec<_> = all.iter().flat_map(|(_, [a, b, c, d])| [[*a, *b, *c], [*a, *c, *d]]).collect();
     d.sprite_triangles(&skin, &triangles);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mirrored_skin_still_shows_its_front_face() {
+        let mut sides = Vec::new();
+        faces(&PARTS[0], 0.0, PARTS[0].skin, false, 0.0, &mut sides);
+        let front = sides.iter().find(|f| f.at.iter().all(|v| v[2] < 0.0)).unwrap();
+        let back = sides.iter().find(|f| f.at.iter().all(|v| v[2] > 0.0)).unwrap();
+        let mut p = PartPose::default();
+        p.x_scale = -1.0;
+        for (p, is_front) in [(PartPose::default(), true), (p, true)] {
+            assert_eq!(visible_normal(&front.at.map(|v| place(&p, v)), mirrored(&p)).is_some(), is_front);
+            assert!(visible_normal(&back.at.map(|v| place(&p, v)), mirrored(&p)).is_none());
+        }
+        let mut p = PartPose::default();
+        p.x_scale = f32::MAX;
+        assert!(visible_normal(&front.at.map(|v| place(&p, v)), mirrored(&p)).is_none());
+    }
 }

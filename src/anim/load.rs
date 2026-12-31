@@ -381,14 +381,17 @@ fn bedrock_keys(j: &Json) -> Result<Vec<Raw<'_>>, String> {
     }
     let mut out = Vec::new();
     for (key, v) in entries {
-        let time: f32 = key.parse().unwrap_or(0.0);
+        let time: f32 = key.parse().map_err(|_| format!("invalid keyframe time: {key}"))?;
+        if !time.is_finite() || time < 0.0 || !(time * 20.0).is_finite() {
+            return Err(format!("invalid keyframe time: {key}"));
+        }
         if v.entries().is_empty() {
             out.push(plain(time, vector(v)));
         } else if whole(time, v) {
             out.push(take(time, v));
         } else {
             if let Some(pre) = v.get("pre") {
-                let at = if time == 0.0 { time } else { time - 0.001 };
+                let at = (time - 0.001).max(0.0);
                 let easing = v.get("easing").and_then(Json::str);
                 out.push(Raw { time: at, vector: vector(pre), easing, object: easing.map(|_| v) });
             }
@@ -400,6 +403,9 @@ fn bedrock_keys(j: &Json) -> Result<Vec<Raw<'_>>, String> {
             }
         }
     }
+    // Keyframes are JSON object members: their textual order is not chronological.
+    // Stable sorting also preserves the pre/post order when both have the same time.
+    out.sort_by(|a, b| a.time.total_cmp(&b.time));
     Ok(out)
 }
 
@@ -495,5 +501,21 @@ fn spline_args(frames: &mut [Keyframe], kind: usize) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+
+    #[test]
+    fn bedrock_keyframes_are_sorted_numerically_before_interpolation() {
+        let ordered = Json::parse(r#"{"0":[0,0,0], "1":[180,0,0], "2":[90,0,0]}"#).unwrap();
+        let shuffled = Json::parse(r#"{"2":[90,0,0], "0":[0,0,0], "1":[180,0,0]}"#).unwrap();
+        let sorted = bedrock_frames(&ordered, ROT).unwrap();
+        assert_eq!(bedrock_frames(&shuffled, ROT).unwrap(), sorted);
+        assert!(sorted.iter().flatten().all(|f| f.length >= 0.0));
+        assert!(bedrock_keys(&Json::parse(r#"{"NaN":[0,0,0]}"#).unwrap()).is_err());
+        assert!(bedrock_keys(&Json::parse(r#"{"-1":[0,0,0]}"#).unwrap()).is_err());
     }
 }

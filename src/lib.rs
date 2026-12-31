@@ -15,6 +15,35 @@ mod ui;
 pub mod wire;
 
 #[cfg(test)]
+mod test_host {
+    use mod_api::prelude::*;
+    use mod_api::{CameraType, ClientHost, Host, SoundPlay, SoundRef};
+    use std::cell::Cell;
+
+    pub struct CameraHost(pub Cell<CameraType>);
+
+    impl Host for CameraHost {}
+    mod_api::impl_host_areas!(CameraHost);
+    impl ClientHost for CameraHost {}
+    mod_api::impl_client_host_areas!(CameraHost, except(client_view, config, client_input, effects));
+    impl ConfigClientHost for CameraHost {
+        fn translate(&self, _: &str) -> Option<String> { None }
+        fn setting_choice(&self, _: &str) -> Option<u32> { None }
+        fn setting_bool(&self, key: &str) -> Option<bool> { (key == "icons").then_some(true) }
+    }
+    impl ClientInputClientHost for CameraHost {
+        fn millis(&self) -> u64 { 0 }
+    }
+    impl EffectsClientHost for CameraHost {
+        fn play_local_sound(&self, _: &SoundPlay, _: u32) -> Option<SoundRef> { None }
+    }
+    impl ClientViewClientHost for CameraHost {
+        fn camera_type(&self) -> CameraType { self.0.get() }
+        fn set_camera_type(&self, camera: CameraType) { self.0.set(camera); }
+    }
+}
+
+#[cfg(test)]
 mod packet_tests;
 #[cfg(test)]
 mod reference_tests;
@@ -147,8 +176,12 @@ impl Hooks for Rustmotes {
         self.game().joined(event.uuid);
     }
 
-    fn client_player_logging_out(&self, _: &mut dyn ClientHost, _: &mut ClientPlayerLoggingOutEvent) {
-        self.game().left();
+    fn client_player_logging_out(&self, host: &mut dyn ClientHost, _: &mut ClientPlayerLoggingOutEvent) {
+        self.game().left(host);
+    }
+
+    fn client_entity_leave(&self, _: &mut dyn ClientHost, event: &mut ClientEntityLeaveEvent<'_>) {
+        self.game().unseen(event.uuid.0, event.entity);
     }
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {
@@ -228,8 +261,8 @@ impl Hooks for Rustmotes {
     }
 
     fn screen_key_released_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyReleasedPreEvent<'_>) -> Flow {
-        let key = event.key;
-        self.screen(host, |ui, game| ui.key_released(host, &game.library, key))
+        let (key, at) = (event.key, event.screen.mouse);
+        self.screen(host, |ui, game| ui.key_released(host, &game.library, key, at))
     }
 
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {

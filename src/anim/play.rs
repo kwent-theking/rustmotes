@@ -149,7 +149,7 @@ fn span<'a>(c: &'a Channel, anim: &Animation, m: Moment) -> Span<'a> {
             last: i == n - 1,
         }
     };
-    if anim.player_animator && anim.repeats() {
+    if anim.player_animator && matches!(anim.loops, Loop::Return(_)) {
         let back = anim.return_tick();
         let first = find(back).min(n - 1);
         // PlayerAnimator eases from a loop's last keyframe, over the seam, into the one it returns to.
@@ -261,8 +261,11 @@ impl<'a> Frame<'a> {
                 tree.pose(i);
             }
         }
-        let torso_bend = bones[TORSO].v[BEND];
-        Self { anim, tick: m.tick, bones, torso_bend, customs }
+        // Limbs carried by the torso must use its displayed bend, including fade-in and
+        // fade-out; a raw keyframe value snaps the arms/head away from the torso at seams.
+        let mut frame = Self { anim, tick: m.tick, bones, torso_bend: 0.0, customs };
+        frame.torso_bend = frame.unbent(TORSO, IDENTITY)[BEND];
+        frame
     }
 
     /// `bone`, starting from how the game posed it (`PlayerAnimBone` units: y up, from its rest).
@@ -490,13 +493,19 @@ impl Matrix {
         bone[POS] = pivot[0] - self.t[0];
         bone[POS + 1] = self.t[1] - pivot[1];
         bone[POS + 2] = -self.t[2] - pivot[2];
-        let c = &self.c;
-        bone[ROT] = c[1][2].atan2(c[2][2]);
-        bone[ROT + 1] = (-c[0][2]).atan2((1.0 - c[0][2] * c[0][2]).max(0.0).sqrt());
-        bone[ROT + 2] = c[0][1].atan2(c[0][0]);
-        for (axis, col) in c.iter().enumerate() {
-            bone[SCALE + axis] *= col.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut c = self.c;
+        for (axis, col) in c.iter_mut().enumerate() {
+            let length = col[0].hypot(col[1]).hypot(col[2]);
+            bone[SCALE + axis] *= length;
+            // Columns of a scaled parent's matrix are not unit basis vectors. Extract angles
+            // from their directions; otherwise enlarging a parent changes its child's rotation.
+            if length > 0.0 && length.is_finite() {
+                for value in col { *value /= length; }
+            }
         }
+        bone[ROT] = c[1][2].atan2(c[2][2]);
+        bone[ROT + 1] = (-c[0][2]).atan2(c[0][0].hypot(c[0][1]));
+        bone[ROT + 2] = c[0][1].atan2(c[0][0]);
     }
 }
 
@@ -571,4 +580,75 @@ fn refit(anim: &Animation, c: &Channel, turns: bool, by: f32) -> Option<Channel>
 fn fits(points: &[(f32, f32)], by: f32) -> bool {
     let (a, b) = (points[0], points[points.len() - 1]);
     points.iter().all(|p| (lerp(a.1, b.1, (p.0 - a.0) / (b.0 - a.0)) - p.1).abs() <= by)
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+
+
+    #[test]
+    fn torso_and_carried_limbs_fade_together() {
+        let mut bone = super::super::Bone::default();
+        let keyframe = |length| super::super::Keyframe {
+            length,
+            start: Value::Num(std::f32::consts::FRAC_PI_2),
+            end: Value::Num(std::f32::consts::FRAC_PI_2),
+            easing: easing::LINEAR,
+            args: Vec::new(),
+        };
+        bone[BEND] = Channel::new(vec![keyframe(10.0), keyframe(13.0)]);
+        let anim = Animation {
+            id: 1, length: 23.0, loops: Loop::Once, player_animator: true,
+            bend_others: true, ease_before: true, begin: Some(10.0), end: Some(20.0),
+            bones: vec![("torso".into(), bone)], sounds: Vec::new(),
+            particles: Vec::new(), instructions: Vec::new(), customs: Vec::new(), parents: Vec::new(),
+        };
+        for tick in [0.0, 5.0, 10.0, 20.0, 22.0, 23.0] {
+            let frame = Frame::new(&anim, Moment { tick, looped: false });
+            let bend = frame.bone(TORSO, IDENTITY)[BEND];
+            let head = frame.bone(HEAD, IDENTITY)[ROT];
+            assert!((bend - head).abs() < 1e-4, "tick {tick}: torso bend {bend}, head rotation {head}");
+            if tick == 0.0 || tick == 23.0 { assert!(head.abs() < 1e-4); }
+        }
+    }
+
+    #[test]
+    fn holding_the_last_pose_does_not_blend_back_to_the_start() {
+        let json = r#"{
+            "animations": {
+                "animation.hold": {
+                    "loop": "hold_on_last_frame",
+                    "animation_length": 5,
+                    "bones": { "head": { "rotation": {"0":[0,0,0], "2":[90,0,0]} } }
+                }
+            }
+        }"#;
+        let parsed = super::super::load::from_json(json, "hold").unwrap().remove(0);
+        let mut anim = (*parsed.anim).clone();
+        anim.player_animator = true;
+        assert_eq!(anim.loops, Loop::Hold);
+        for tick in [40.0, 60.0, 100.0, 120.0] {
+            let frame = Frame::new(&anim, moment(&anim, tick).unwrap());
+            assert!((frame.bone(HEAD, IDENTITY)[ROT] - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        }
+    }
+    #[test]
+    fn scaling_a_parent_does_not_change_a_childs_rotation() {
+        let mut rotated = Matrix::translation([0.0; 3]);
+        let expected = [0.3, std::f32::consts::FRAC_PI_6, -0.2];
+        for axis in [2, 1, 0] {
+            rotated.turn(axis, expected[axis]);
+        }
+        for scale in [[1.0; 3], [2.0; 3], [3.0, 0.5, 2.0]] {
+            let mut m = rotated;
+            m.scale(scale);
+            let mut child = IDENTITY;
+            m.apply(&mut child, [0.0; 3]);
+            for axis in 0..3 {
+                assert!((child[ROT + axis] - expected[axis]).abs() < 1e-5);
+                assert!((child[SCALE + axis] - scale[axis]).abs() < 1e-5);
+            }
+        }
+    }
 }

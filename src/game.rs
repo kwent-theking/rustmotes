@@ -88,11 +88,11 @@ impl Game {
         self.server = Server::Joined;
     }
 
-    pub fn left(&mut self) {
+    pub fn left(&mut self, host: &dyn ClientHost) {
+        self.restore_camera(host);
         self.players.clear();
         self.library.left_server();
         self.server = Server::None;
-        self.camera = None;
     }
 
     /// The game's own models may have changed.
@@ -295,6 +295,18 @@ impl Game {
         }
     }
 
+    /// A network ID can immediately be assigned to another player. Keep the emote by UUID so it
+    /// can resume when the same player comes back into view, but don't render or play audio for
+    /// an entity handle the client has retired.
+    pub fn unseen(&mut self, player: u128, entity: EntityRef) {
+        if let Some(active) = self.players.get_mut(&player)
+            && active.entity == Some(entity)
+        {
+            active.entity = None;
+            active.shown.entity = None;
+        }
+    }
+
     /// Draws the models and the moved items of the emote of the player drawn as `entity`. Tells whether
     /// it moves what the main and the other hand hold: those items it drew itself.
     pub fn draw(
@@ -310,8 +322,7 @@ impl Game {
         };
         let Some(m) = a.playing.moment(now) else { return [false; 2] };
         let frame = play::Frame::new(&a.playing.anim, m);
-        a.shown.draw(&frame, &self.looks, entity, parts, slim, draw);
-        a.shown.hands()
+        a.shown.draw(&frame, &self.looks, entity, parts, slim, draw)
     }
 
     /// Poses a player's body where their emote is, `partial` of a tick after the last one.
@@ -389,3 +400,48 @@ fn may_play(host: &dyn ClientHost) -> bool {
     far <= threshold && standing
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_host::CameraHost;
+    use mod_api::WorldEpoch;
+    use std::cell::Cell;
+
+    #[test]
+    fn disconnect_restores_only_the_camera_the_mod_changed() {
+        let mut game = Game::default();
+        let host = CameraHost(Cell::new(CameraType::FirstPerson));
+        game.turn_camera(&host);
+        assert_eq!(host.0.get(), CameraType::ThirdPersonFront);
+        game.left(&host);
+        assert_eq!(host.0.get(), CameraType::FirstPerson);
+        game.turn_camera(&host);
+        host.0.set(CameraType::ThirdPersonBack); // The player used F5.
+        game.left(&host);
+        assert_eq!(host.0.get(), CameraType::ThirdPersonBack);
+        assert!(game.camera.is_none());
+    }
+
+    #[test]
+    fn retiring_an_entity_clears_its_ephemeral_handles_but_not_another_player() {
+        let mut game = Game::default();
+        let emote = crate::anim::load::from_json(include_str!("emotes/cat.json"), "cat").unwrap().remove(0);
+        let id = EntityRef::new(WorldEpoch::new(1), 42);
+        let replacement = EntityRef::new(WorldEpoch::new(1), 50);
+        for (player, current) in [(1, id), (2, replacement)] {
+            let mut active = Active::new(Playing::new(emote.anim.clone(), 0.0, 0.0), None, false);
+            active.entity = Some(current);
+            active.shown.entity = Some(current.id());
+            game.players.insert(player, active);
+        }
+        game.unseen(1, id);
+        assert!(game.players[&1].entity.is_none());
+        assert!(game.players[&1].shown.entity.is_none());
+        assert_eq!(game.players[&2].entity, Some(replacement));
+        assert_eq!(game.players[&2].shown.entity, Some(50));
+        game.seen(1, replacement);
+        game.unseen(1, id); // A stale callback for a different handle.
+        assert_eq!(game.players[&1].entity, Some(replacement));
+    }
+}

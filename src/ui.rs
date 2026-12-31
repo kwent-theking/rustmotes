@@ -78,6 +78,14 @@ pub struct Ui {
     pub todo: Vec<Todo>,
 }
 
+/// The wheel's instructions may only occupy the wheel row. Moving a tall translation
+/// above it covers the keybind and Reset controls at the minimum GUI size.
+fn side_guide_top(wheel: Rect, screen_h: f32, tall: f32) -> Option<f32> {
+    let top = wheel[1];
+    let bottom = screen_h - FOOTER - tall;
+    (bottom >= top).then(|| (top + (wheel[3] - tall) / 2.0).floor().clamp(top, bottom))
+}
+
 fn inside(r: Rect, p: [f32; 2]) -> bool {
     p[0] >= r[0] && p[0] < r[0] + r[2] && p[1] >= r[1] && p[1] < r[1] + r[3]
 }
@@ -217,7 +225,7 @@ impl Ui {
             top += 8.0;
         }
         let content = h - FOOTER - top;
-        let size = (w * 0.8).min(content * 0.8).min(512.0).round();
+        let size = (w * 0.8).min(content * 0.8).min(512.0).max(0.0).round();
         let rect = [((w - size) / 2.0).floor(), top + ((content - size) / 2.0).floor(), size, size];
         // It opens over a third of a second.
         let t = (host.millis().saturating_sub(self.opened) as f32 / 333.0).min(1.0);
@@ -247,22 +255,19 @@ impl Ui {
         progress: f32,
         picking: bool,
     ) {
+        if w < 48.0 || h < 48.0 {
+            return;
+        }
         let middle = [x + (w / 2.0).floor(), y + (h / 2.0).floor()];
         let s = (w / 8.0).floor();
         let number = (self.wheel_page + 1).to_string();
         let wide = d.text_width(&number);
-        let away = ((12.0 + wide) / 2.0 + 2.0).max(s);
-        for (side, sprite) in [(-1.0, "recipe_book/page_backward"), (1.0, "recipe_book/page_forward")] {
-            let r = [middle[0] - 6.0 + side * away, middle[1] - 8.0, 12.0, 17.0];
-            let over = inside(r, mouse);
-            let name = if over { format!("{sprite}_highlighted") } else { sprite.to_owned() };
-            d.sprite(&name, [0.0, 0.0, 12.0, 17.0], r, None);
-            if over {
-                d.request_cursor(CursorShape::PointingHand);
-            }
-            self.hits.push((r, Hit::Turn(side as i32)));
-        }
-        d.text(&number, [middle[0] - (wide / 2.0).floor(), middle[1] - 4.0], WHITE, true);
+        let arrow = (w / 112.0).min(1.0);
+        let [aw, ah] = [12.0 * arrow, 17.0 * arrow];
+        let away = ((aw + wide) / 2.0 + 2.0).max(s);
+        let arrows = [(-1.0, "recipe_book/page_backward"), (1.0, "recipe_book/page_forward")]
+            .map(|(side, sprite)| ([middle[0] - aw / 2.0 + side * away, middle[1] - ah / 2.0, aw, ah], side, sprite));
+        let on_arrow = arrows.iter().any(|(r, _, _)| inside(*r, mouse));
 
         let round = host.setting_bool("round_wheel") == Some(true);
         let icons = host.setting_bool("icons") == Some(true);
@@ -279,7 +284,8 @@ impl Ui {
             let r = [at[0], at[1], s * 2.0, s * 2.0];
             let entry = id.and_then(|id| library.get(id));
             // While it opens nothing is picked by accident.
-            let over = progress > 0.9 && inside(r, mouse);
+            let ready = progress > 0.9;
+            let over = ready && !on_arrow && inside(r, mouse);
             d.draw_menu_background([r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0], true);
             outline(d, r, EDGE);
             let usable = if picking { entry.is_some() } else { self.waiting.is_none() };
@@ -310,8 +316,22 @@ impl Ui {
                 // An emote that isn't here now: a server's, or a file that is gone.
                 d.text("?", [r[0] + s - 3.0, r[1] + s - 4.0], GREY, true);
             }
-            self.hits.push((r, Hit::Slot(i)));
+            if ready && usable {
+                self.hits.push((r, Hit::Slot(i)));
+            }
         }
+        // The arrows must remain visible and clickable even when opening slots overlap them,
+        // or at high GUI scale when there is little space in the center of the wheel.
+        for (r, side, sprite) in arrows {
+            let over = inside(r, mouse);
+            let name = if over { format!("{sprite}_highlighted") } else { sprite.to_owned() };
+            d.sprite(&name, [0.0, 0.0, 12.0, 17.0], r, None);
+            if over {
+                d.request_cursor(CursorShape::PointingHand);
+            }
+            self.hits.push((r, Hit::Turn(side as i32)));
+        }
+        d.text(&number, [middle[0] - (wide / 2.0).floor(), middle[1] - 4.0], WHITE, true);
     }
 
     fn list(
@@ -325,6 +345,12 @@ impl Ui {
     ) {
         let [x, y, w, h] = view;
         self.view = view;
+        if w <= 0.0 || h <= 0.0 {
+            self.most = 0.0;
+            self.scroll = 0.0;
+            self.bar = None;
+            return;
+        }
         let wanted = self
             .search
             .and_then(|id| self.widgets.text_field(id))
@@ -400,7 +426,8 @@ impl Ui {
     fn draw_search(&mut self, d: &mut dyn DrawContext, host: &dyn ClientHost, mouse: [f32; 2]) {
         let [w, _] = d.size();
         let Some(id) = self.search else { return };
-        let r = [((w - 200.0) / 2.0).floor(), 6.0, 200.0, 20.0];
+        let width = 200.0_f32.min((w - 8.0).max(0.0));
+        let r = [((w - width) / 2.0).floor(), 6.0, width, 20.0];
         let focused = self.widgets.focused() == Some(id);
         let Some(field) = self.widgets.text_field_mut(id) else { return };
         field.rect = r;
@@ -487,11 +514,11 @@ impl Ui {
             self.waiting = None;
         }
         d.draw_menu_background([0.0, 0.0, w, h], true);
-        let size = (w / 2.5).min(h / 2.3).min(256.0).round();
+        let preferred_size = (w / 2.5).min(h / 2.3).min(256.0).round();
         let list = (w / 3.0).floor();
-        let room = w - list - size - 4.0 * GAP;
+        let room = w - list - preferred_size - 4.0 * GAP;
         let guide = room.min(150.0);
-        let column = (size + if guide > 40.0 { GAP + guide } else { 0.0 }).max(2.0 * SMALL + GAP).min(w - list - 3.0 * GAP);
+        let column = (preferred_size + if guide > 40.0 { GAP + guide } else { 0.0 }).max(2.0 * SMALL + GAP).min(w - list - 3.0 * GAP);
         let left = ((w - list - GAP - column) / 2.0).floor().max(2.0);
         let view = [left, HEADER, list, h - HEADER - FOOTER];
         d.fill(view, 0x7000_0000);
@@ -501,7 +528,14 @@ impl Ui {
         let x = left + list + GAP;
         let half = ((column.min(2.0 * SMALL + GAP) - GAP) / 2.0).floor();
         let mut y = HEADER + 2.0;
-        y += self.guide(d, &say(host, "emotecraft.options.keybind"), [x, y], half * 2.0 + GAP) + 6.0;
+        let guide_width = half * 2.0 + GAP;
+        let key_guide = say(host, "emotecraft.options.keybind");
+        let guide_tall = lines(d, &key_guide, guide_width - 8.0).len() as f32 * 9.0 + 8.0;
+        // Prefer the interactive controls over the explanatory text on short windows.
+        // In particular, never move the wheel back upward across the keybind buttons.
+        if h - FOOTER - y - (guide_tall + 6.0) - 28.0 >= preferred_size.min(96.0) {
+            y += self.guide(d, &key_guide, [x, y], guide_width) + 6.0;
+        }
         let selected = self.selected.filter(|id| game.library.get(*id).is_some());
         let bound = selected.and_then(|id| game.library.keys.iter().find(|(_, e)| *e == id));
         let label = match bound {
@@ -513,14 +547,17 @@ impl Ui {
         let reset = say(host, "controls.reset");
         self.button(d, mouse, [x + half + GAP, y, half, 20.0], &reset, bound.map(|_| Hit::ClearKey));
         y += 28.0;
-        let rect = [x, y.min(h - FOOTER - size).max(HEADER), size, size];
+        let size = preferred_size.min(h - FOOTER - y - 2.0).min(column).max(0.0).floor();
+        let rect = [x, y, size, size];
         self.wheel(d, host, mouse, &game.library, before, rect, 1.0, false);
-        if guide > 40.0 {
+        if guide > 40.0 && size >= 48.0 {
             let text = ["emotecraft.options.fastmenu", "emotecraft.options.fastmenu2", "emotecraft.options.fastmenu3"]
                 .map(|k| say(host, k))
                 .join(" ");
             let tall = lines(d, &text, guide - 8.0).len() as f32 * 9.0 + 8.0;
-            self.guide(d, &text, [x + size + GAP, (rect[1] + (size - tall) / 2.0).floor()], guide);
+            if let Some(top) = side_guide_top(rect, h, tall) {
+                self.guide(d, &text, [x + size + GAP, top], guide);
+            }
         }
         let on_row = self.hits.iter().any(|(r, h)| matches!(h, Hit::Row(_)) && inside(*r, mouse));
         if on_row {
@@ -537,6 +574,14 @@ impl Ui {
 
     fn turn_page(&mut self, by: i32) {
         self.wheel_page = (self.wheel_page as i32 + by).rem_euclid(PAGES as i32) as usize;
+        // These targets and previews still belong to the *old* wheel until the next draw.
+        self.hits.retain(|(_, hit)| !matches!(hit, Hit::Slot(_)));
+        self.over = None;
+    }
+
+    fn invalidate_rows(&mut self) {
+        self.hits.retain(|(_, hit)| !matches!(hit, Hit::Row(_)));
+        self.over = None;
     }
 
     fn pick(&mut self, library: &Library, slot: usize) -> bool {
@@ -653,8 +698,14 @@ impl Ui {
             None
         }) {
             let h = self.view[3];
-            let tall = (h * h / (self.most + h)).clamp(32.0_f32.min(h), h);
-            self.scroll = (self.scroll + (at[1] - from) * self.most / (h - tall).max(1.0)).clamp(0.0, self.most);
+            if self.most > 0.0 && h > 0.0 {
+                let tall = (h * h / (self.most + h)).clamp(32.0_f32.min(h), h);
+                let next = (self.scroll + (at[1] - from) * self.most / (h - tall).max(1.0)).clamp(0.0, self.most);
+                if next != self.scroll {
+                    self.scroll = next;
+                    self.invalidate_rows();
+                }
+            }
         } else {
             self.widgets.mouse_dragged(host, at, button);
         }
@@ -662,7 +713,11 @@ impl Ui {
 
     pub fn scrolled(&mut self, at: [f32; 2], by: f64) {
         if self.page != Page::Wheel && inside(self.view, at) {
-            self.scroll = (self.scroll - by as f32 * ROW / 2.0).clamp(0.0, self.most);
+            let next = (self.scroll - by as f32 * ROW / 2.0).clamp(0.0, self.most);
+            if next != self.scroll {
+                self.scroll = next;
+                self.invalidate_rows();
+            }
         } else if by != 0.0 && self.page != Page::List {
             self.turn_page(if by < 0.0 { 1 } else { -1 });
         }
@@ -681,7 +736,13 @@ impl Ui {
             self.back(host);
             return;
         }
-        if self.widgets.key_pressed(host, key, modifiers) != Outcome::Ignored || self.widgets.focused().is_some() {
+        let before = self.search_value().to_owned();
+        let handled = self.widgets.key_pressed(host, key, modifiers) != Outcome::Ignored;
+        if before != self.search_value() {
+            self.scroll = 0.0;
+            self.invalidate_rows();
+        }
+        if handled || self.widgets.focused().is_some() {
             return;
         }
         if self.page != Page::Wheel {
@@ -703,21 +764,33 @@ impl Ui {
         }
     }
 
-    pub fn key_released(&mut self, host: &dyn ClientHost, library: &Library, key: &str) {
-        if self.page == Page::Wheel && crate::holds(host) && crate::is_wheel_key(host, key) {
-            // Letting go plays what the pointer is on.
-            if let Some(e) = self.over.and_then(|(id, _)| library.get(id)) {
-                self.todo.push(Todo::Play(e.emote.clone()));
-            } else {
-                self.todo.push(Todo::Close);
-            }
+    fn release_wheel(&mut self, library: &Library, at: [f32; 2]) {
+        // The mouse may have moved since the last render, even before another hover was drawn.
+        // Use the current pointer and live hit geometry, not the previous frame's preview.
+        if let Some(Hit::Slot(i)) = self.hit(at) && self.pick(library, i) {
+            return;
         }
+        self.todo.push(Todo::Close);
+    }
+
+    pub fn key_released(&mut self, host: &dyn ClientHost, library: &Library, key: &str, at: [f32; 2]) {
+        if self.page == Page::Wheel && crate::holds(host) && crate::is_wheel_key(host, key) {
+            self.release_wheel(library, at);
+        }
+    }
+
+    fn search_value(&self) -> &str {
+        self.search.and_then(|id| self.widgets.text_field(id)).map_or("", |f| f.value())
     }
 
     pub fn typed(&mut self, host: &dyn ClientHost, c: char) {
         if self.waiting.is_none() {
+            let before = self.search_value().to_owned();
             self.widgets.char_typed(host, c);
-            self.scroll = 0.0;
+            if before != self.search_value() {
+                self.scroll = 0.0;
+                self.invalidate_rows();
+            }
         }
     }
 }
@@ -748,7 +821,8 @@ fn person(
     if d.push_clip(r).is_ok() {
         let stand = Stand {
             at: [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0],
-            size: r[3] / part,
+            // Fit a normal player (and wide poses) in the column, not just vertically.
+            size: (r[3] / part).min(r[2] * 0.70),
             yaw: look[0],
             pitch: look[1],
         };
@@ -784,5 +858,117 @@ pub fn run(todo: Todo, host: &mut dyn ClientHost, game: &mut Game) {
         }
         Todo::Save => game.library.save(host),
         Todo::Rescan => game.library.rescan(host),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_host::CameraHost;
+    use mod_api::CameraType;
+    use std::cell::Cell;
+
+    struct Canvas;
+    impl DrawContext for Canvas {
+        fn size(&self) -> [f32; 2] { [320.0, 180.0] }
+        fn push_clip(&mut self, _: Rect) -> Result<(), mod_api::GuiClipRefusal> { Ok(()) }
+        fn pop_clip(&mut self) -> Result<(), mod_api::GuiClipRefusal> { Ok(()) }
+        fn widget_button(&mut self, _: Rect, _: &Text, _: bool, _: bool) -> Result<(), mod_api::TextFormError> { Ok(()) }
+        fn text_width(&self, text: &str) -> f32 { text.chars().count() as f32 * 6.0 }
+        fn draw_menu_background(&mut self, _: Rect, _: bool) {}
+        fn sprite(&mut self, _: &str, _: Rect, _: Rect, _: Option<u32>) -> bool { true }
+        fn text(&mut self, _: &str, _: [f32; 2], _: u32, _: bool) {}
+        fn fill(&mut self, _: Rect, _: u32) {}
+        fn request_cursor(&mut self, _: CursorShape) {}
+    }
+
+
+    #[test]
+    fn page_and_pointer_changes_cannot_release_the_old_emote() {
+        let mut ui = Ui::default();
+        let mut host = CameraHost(Cell::new(CameraType::FirstPerson));
+        let mut library = Library::default();
+        library.tick(&mut host);
+        let cat = library.entries[0].emote.id();
+        library.wheel[0][0] = Some(cat);
+        library.wheel[1][0] = Some(cat);
+        let rect = [0.0, 0.0, 160.0, 160.0];
+        ui.wheel(&mut Canvas, &host, [30.0, 30.0], &library, None, rect, 1.0, true);
+        assert_eq!(ui.over.map(|(id, _)| id), Some(cat));
+        ui.release_wheel(&library, [80.0, 80.0]); // Cursor moved since render.
+        assert!(matches!(ui.todo.as_slice(), [Todo::Close]));
+        ui.todo.clear();
+        ui.turn_page(1); // User scrolled, but has not yet seen that page.
+        ui.release_wheel(&library, [30.0, 30.0]);
+        assert!(matches!(ui.todo.as_slice(), [Todo::Close]));
+        ui.todo.clear();
+        ui.hits.clear();
+        ui.wheel(&mut Canvas, &host, [30.0, 30.0], &library, None, rect, 1.0, true);
+        ui.release_wheel(&library, [30.0, 30.0]);
+        assert!(matches!(ui.todo.as_slice(), [Todo::Play(e)] if e.id() == cat));
+    }
+
+    #[test]
+    fn long_wheel_instructions_never_overlap_keybind_controls() {
+        let wheel = [120.0, 100.0, 100.0, 100.0];
+        // A long translation at 320x240: the old layout moved the box up over Reset.
+        assert_eq!(side_guide_top(wheel, 240.0, 125.0), None);
+        let top = side_guide_top(wheel, 240.0, 90.0).unwrap();
+        assert!(top >= wheel[1] && top + 90.0 <= 240.0 - FOOTER);
+        assert_eq!(side_guide_top(wheel, 240.0, 107.0), Some(wheel[1]));
+    }
+
+    #[test]
+    fn compact_settings_preserve_wheel_buttons_and_footer() {
+        let mut ui = Ui::default();
+        let mut host = CameraHost(Cell::new(CameraType::FirstPerson));
+        let mut game = Game::default();
+        game.library.tick(&mut host);
+        ui.page = Page::Settings;
+        ui.selected = Some(game.library.entries[0].emote.id());
+        ui.draw_settings(&mut Canvas, &host, [0.0, 0.0], &game, None);
+        let key_button = ui.hits.iter().find_map(|(r, hit)| (*hit == Hit::SetKey).then_some(*r)).unwrap();
+        let slots: Vec<_> = ui.hits.iter().filter_map(|(r, hit)| matches!(hit, Hit::Slot(_)).then_some(*r)).collect();
+        assert_eq!(slots.len(), SLOTS);
+        for r in slots {
+            assert!(r[1] >= key_button[1] + key_button[3]);
+            assert!(r[1] + r[3] <= 180.0 - FOOTER);
+            assert!(r[0] >= 0.0 && r[0] + r[2] <= 320.0);
+        }
+    }
+
+    #[test]
+    fn scrolling_invalidates_previously_drawn_rows() {
+        let mut ui = Ui::default();
+        ui.page = Page::List;
+        ui.view = [0.0, 0.0, 200.0, 80.0];
+        ui.most = 110.0;
+        ui.hits.push(([0.0, 0.0, 200.0, 36.0], Hit::Row(1)));
+        ui.over = Some((1, 0));
+        ui.scrolled([20.0, 15.0], -1.0);
+        assert!(ui.scroll > 0.0);
+        assert!(ui.hit([20.0, 15.0]).is_none());
+        assert!(ui.over.is_none());
+    }
+    #[test]
+    fn mouse_only_picks_a_usable_slot_after_the_opening_animation() {
+        let mut ui = Ui::default();
+        let mut host = CameraHost(Cell::new(CameraType::FirstPerson));
+        let mut library = Library::default();
+        library.tick(&mut host);
+        let cat = library.entries[0].emote.id();
+        library.wheel[0][0] = Some(cat);
+        let rect = [0.0, 0.0, 160.0, 160.0];
+        let center = [80.0, 80.0];
+        ui.wheel(&mut Canvas, &host, center, &library, None, rect, 0.0, true);
+        ui.mouse_pressed(&host, &mut library, center, 0, 0);
+        assert!(ui.todo.is_empty());
+        assert!(!ui.hits.iter().any(|(_, hit)| matches!(hit, Hit::Slot(_))));
+        assert!(matches!(ui.hit([100.0, 80.0]), Some(Hit::Turn(1))));
+
+        ui.hits.clear();
+        ui.wheel(&mut Canvas, &host, [30.0, 30.0], &library, None, rect, 1.0, true);
+        ui.mouse_pressed(&host, &mut library, [30.0, 30.0], 0, 0);
+        assert!(matches!(ui.todo.as_slice(), [Todo::Play(e)] if e.id() == cat));
     }
 }

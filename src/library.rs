@@ -6,9 +6,10 @@ use crate::json::Json;
 use crate::proto;
 use crate::song::Song;
 use crate::wire::{parse_uuid, uuid_text};
-use mod_api::{DynamicTextureAddress, DynamicTextureFilter, DynamicTextureSampler};
+use mod_api::{DynamicTextureAddress, DynamicTextureError, DynamicTextureFilter, DynamicTextureSampler};
 use mod_api::{ClientHost, ConfigEntryKind, ConfigPath, Identifier};
 use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 pub const PAGES: usize = 15;
@@ -48,7 +49,7 @@ pub struct Library {
     /// Files still to read, one a tick, so that none of it stalls a frame.
     built_in: VecDeque<usize>,
     files: VecDeque<String>,
-    icons: HashMap<u128, Option<(String, f32)>>,
+    icons: HashMap<u128, Icon>,
     fresh: Vec<Entry>,
     scanning: bool,
     loaded: bool,
@@ -109,15 +110,24 @@ impl Library {
 
     fn entry(&mut self, host: &mut dyn ClientHost, emote: Emote, icon: Option<Vec<u8>>, from: From) -> Entry {
         let id = emote.id();
-        let icon = match self.icons.get(&id) {
-            Some(known) if icon.is_some() => known.clone(),
-            _ => icon.and_then(|file| {
-                let made = make_icon(host, id, &file);
-                self.icons.insert(id, made.clone());
-                made
-            }),
-        };
+        let icon = icon.and_then(|file| self.icon(id, &file, |replace| make_icon(host, id, &file, replace)));
         Entry { emote: shown(host, emote), from, icon }
+    }
+
+    // A corrupt icon or rejected upload must not poison all future rescans for this UUID.
+    // Keep the last successful texture identity; compare file contents to detect edits.
+    fn icon(
+        &mut self, id: u128, file: &[u8], make: impl FnOnce(bool) -> Option<(String, f32)>,
+    ) -> Option<(String, f32)> {
+        let mut hash = DefaultHasher::new();
+        file.hash(&mut hash);
+        let fingerprint = hash.finish();
+        if let Some(known) = self.icons.get(&id).filter(|known| known.fingerprint == fingerprint) {
+            return Some(known.sprite.clone());
+        }
+        let sprite = make(self.icons.contains_key(&id))?;
+        self.icons.insert(id, Icon { fingerprint, sprite: sprite.clone() });
+        Some(sprite)
     }
 
     pub fn withdraw(&mut self, ids: &[u128]) {
@@ -281,7 +291,12 @@ fn read_file(host: &dyn ClientHost, file: &str) -> Vec<(Emote, Option<Vec<u8>>)>
 /// Bigger ones are not icons: Emotecraft's are 256 pixels.
 const MOST_ICON: u32 = 1024;
 
-fn make_icon(host: &mut dyn ClientHost, id: u128, file: &[u8]) -> Option<(String, f32)> {
+struct Icon {
+    fingerprint: u64,
+    sprite: (String, f32),
+}
+
+fn make_icon(host: &mut dyn ClientHost, id: u128, file: &[u8], replace: bool) -> Option<(String, f32)> {
     let read = if file.starts_with(b"\x89PNG") {
         crate::png::read(file).map_err(String::from)
     } else {
@@ -300,11 +315,36 @@ fn make_icon(host: &mut dyn ClientHost, id: u128, file: &[u8]) -> Option<(String
     };
     let name = Identifier::parse(&format!("rustmotes:emote/{id:032x}")).ok()?;
     let sampler = DynamicTextureSampler::new(DynamicTextureFilter::Linear, DynamicTextureAddress::default());
-    match host.create_dynamic_texture_with(&name, image.width, image.height, &image.rgba, sampler) {
+    let result = if replace {
+        match host.update_dynamic_texture(&name, image.width, image.height, &image.rgba) {
+            Err(DynamicTextureError::Unknown) => host.create_dynamic_texture_with(&name, image.width, image.height, &image.rgba, sampler),
+            result => result,
+        }
+    } else {
+        host.create_dynamic_texture_with(&name, image.width, image.height, &image.rgba, sampler)
+    };
+    match result {
         Ok(()) => Some((name.to_string(), image.width as f32)),
         Err(e) => {
             eprintln!("[rustmotes] an emote's icon was left out: {e:?}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rescanning_icons_retries_failures_and_updates_changed_files() {
+        let mut library = Library::default();
+        assert_eq!(library.icon(1, b"broken", |replace| { assert!(!replace); None }), None);
+        let good = ("icon".to_owned(), 64.0);
+        assert_eq!(library.icon(1, b"fixed", |replace| { assert!(!replace); Some(good.clone()) }), Some(good.clone()));
+        assert_eq!(library.icon(1, b"fixed", |_| panic!("unchanged icon re-uploaded")), Some(good.clone()));
+        assert_eq!(library.icon(1, b"broken again", |replace| { assert!(replace); None }), None);
+        let resized = ("icon".to_owned(), 128.0);
+        assert_eq!(library.icon(1, b"fixed again", |replace| { assert!(replace); Some(resized.clone()) }), Some(resized));
     }
 }
