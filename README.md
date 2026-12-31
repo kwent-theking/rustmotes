@@ -41,6 +41,17 @@ settings controls separate, avoids selecting stale entries after page/scroll cha
 refreshes edited icons when rescanning the emote library. It also keeps the wheel instructions
 from covering the keybind controls with longer translations at the minimum GUI size.
 
+## Bugfix 1
+
+- Hardened imported animation timing, reflected and flattened parent transforms, and Molang
+  expressions; kept large/discontinuous emotes from stalling or losing step poses during packet
+  simplification.
+- Corrected synchronization of local-only emote replacements, retired long-detached remote
+  players, and refreshed spatial audio on replaced entity handles.
+- Incrementally rescanned emote libraries, resolved local/server UUID conflicts, reclaimed
+  unused icon textures, and preserved pending selections and cursor state across UI transitions.
+- Fixed WASM32 audio bitrate arithmetic and optional icon / malformed varint parsing.
+
 ## Building
 
 `cargo horizon-mod build --wasm` writes `target/horizon-mod/rustmotes.hmod`.

@@ -8,7 +8,7 @@ use crate::song::Song;
 use crate::wire::{parse_uuid, uuid_text};
 use mod_api::{DynamicTextureAddress, DynamicTextureError, DynamicTextureFilter, DynamicTextureSampler};
 use mod_api::{ClientHost, ConfigEntryKind, ConfigPath, Identifier};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -28,13 +28,14 @@ const BUILT_IN: [(&str, &str); 16] = built_in!(
 const SAVED: &str = "saved/wheel.json";
 const README: &str = "saved/readme.txt";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum From {
     BuiltIn,
     File,
     Server,
 }
 
+#[derive(Clone)]
 pub struct Entry {
     pub emote: Arc<Emote>,
     pub from: From,
@@ -49,7 +50,13 @@ pub struct Library {
     /// Files still to read, one a tick, so that none of it stalls a frame.
     built_in: VecDeque<usize>,
     files: VecDeque<String>,
-    icons: HashMap<u128, Icon>,
+    /// Directory pages still to enumerate. Opening settings must not synchronously walk
+    /// a large library on the render/input thread.
+    dirs: VecDeque<(String, u32, Option<String>)>,
+    icons: HashMap<(u128, From), Icon>,
+    icons_dirty: bool,
+    /// Server offers remain available while a same-UUID local file temporarily takes precedence.
+    server_offers: HashMap<u128, Entry>,
     fresh: Vec<Entry>,
     scanning: bool,
     loaded: bool,
@@ -63,7 +70,10 @@ impl Default for Library {
             keys: Vec::new(),
             built_in: (0..BUILT_IN.len()).collect(),
             files: VecDeque::new(),
+            dirs: VecDeque::new(),
             icons: HashMap::new(),
+            icons_dirty: false,
+            server_offers: HashMap::new(),
             fresh: Vec::new(),
             scanning: false,
             loaded: false,
@@ -102,7 +112,17 @@ impl Library {
     }
 
     pub fn add(&mut self, host: &mut dyn ClientHost, emote: Emote, icon: Option<Vec<u8>>, from: From) {
-        if self.get(emote.id()).is_none() {
+        let id = emote.id();
+        if from == From::Server {
+            let entry = self.entry(host, emote, icon, from);
+            self.server_offers.insert(id, entry.clone());
+            if let Some(previous) = self.entries.iter_mut().find(|e| e.emote.id() == id) {
+                if previous.from == From::Server { *previous = entry; }
+            } else {
+                self.entries.push(entry);
+            }
+            self.icons_dirty = true;
+        } else if self.get(id).is_none() {
             let entry = self.entry(host, emote, icon, from);
             self.entries.push(entry);
         }
@@ -110,14 +130,14 @@ impl Library {
 
     fn entry(&mut self, host: &mut dyn ClientHost, emote: Emote, icon: Option<Vec<u8>>, from: From) -> Entry {
         let id = emote.id();
-        let icon = icon.and_then(|file| self.icon(id, &file, |replace| make_icon(host, id, &file, replace)));
+        let icon = icon.and_then(|file| self.icon((id, from), &file, |replace| make_icon(host, (id, from), &file, replace)));
         Entry { emote: shown(host, emote), from, icon }
     }
 
     // A corrupt icon or rejected upload must not poison all future rescans for this UUID.
     // Keep the last successful texture identity; compare file contents to detect edits.
     fn icon(
-        &mut self, id: u128, file: &[u8], make: impl FnOnce(bool) -> Option<(String, f32)>,
+        &mut self, id: (u128, From), file: &[u8], make: impl FnOnce(bool) -> Option<(String, f32)>,
     ) -> Option<(String, f32)> {
         let mut hash = DefaultHasher::new();
         file.hash(&mut hash);
@@ -130,52 +150,85 @@ impl Library {
         Some(sprite)
     }
 
+    /// Refresh visible remote offers after a scan. Local files and built-ins win UUID conflicts,
+    /// and a server's offer can be shown again if its local file goes away.
+    fn sync_servers(&mut self) {
+        self.entries.retain(|e| e.from != From::Server);
+        let mut present: HashSet<_> = self.entries.iter().map(|e| e.emote.id()).collect();
+        self.entries.extend(self.server_offers.values().filter(|e| present.insert(e.emote.id())).cloned());
+    }
+
     pub fn withdraw(&mut self, ids: &[u128]) {
-        self.entries.retain(|e| e.from != From::Server || !ids.contains(&e.emote.id()));
+        for id in ids { self.server_offers.remove(id); }
+        self.entries.retain(|e| e.from != From::Server || self.server_offers.contains_key(&e.emote.id()));
+        self.icons_dirty = true;
     }
 
     pub fn left_server(&mut self) {
+        self.server_offers.clear();
         self.entries.retain(|e| e.from != From::Server);
+        self.icons_dirty = true;
     }
 
-    /// Looks for the player's own emote files again.
-    pub fn rescan(&mut self, host: &dyn ClientHost) {
+    /// A dropped/replaced emote should not keep filling the dynamic texture budget forever.
+    /// Keep textures referenced by visible entries, in-progress local scans, or latent offers.
+    fn prune_icons(&mut self, mut free: impl FnMut(&str) -> bool) {
+        let live: HashSet<_> = self.entries.iter().chain(&self.fresh).chain(self.server_offers.values())
+            .filter_map(|e| e.icon.as_ref().map(|(name, _)| name.as_str())).collect();
+        self.icons_dirty = false;
+        self.icons.retain(|_, icon| {
+            if live.contains(icon.sprite.0.as_str()) { true }
+            else if free(&icon.sprite.0) { false }
+            else { self.icons_dirty = true; true }
+        });
+    }
+
+    /// Looks for the player's own emote files again, incrementally.
+    pub fn rescan(&mut self, _: &dyn ClientHost) {
         self.files.clear();
+        self.dirs.clear();
         self.fresh.clear();
+        self.icons_dirty = true;
         self.scanning = true;
-        self.scan(host, "", 0);
+        self.dirs.push_back((String::new(), 0, None));
     }
 
-    fn scan(&mut self, host: &dyn ClientHost, folder: &str, depth: u32) {
-        let Some(path) = (if folder.is_empty() { Some(ConfigPath::root()) } else { ConfigPath::new(folder).ok() })
-        else {
-            return;
-        };
-        let mut after: Option<String> = None;
-        while let Ok(page) = host.data_files().list(&path, after.as_deref(), 100) {
-            let Some(last) = page.last() else { return };
-            after = Some(last.name.clone());
-            for e in page {
-                let full = if folder.is_empty() { e.name.clone() } else { format!("{folder}/{}", e.name) };
-                if e.stat.kind == ConfigEntryKind::Folder {
-                    if depth < 4 && full != "saved" {
-                        self.scan(host, &full, depth + 1);
-                    }
-                } else if full.ends_with(".json") || full.ends_with(".emotecraft") {
-                    self.files.push_back(full);
-                }
+    fn scan_page(&mut self, host: &dyn ClientHost, folder: String, depth: u32, after: Option<String>) -> bool {
+        let Some(path) = (if folder.is_empty() { Some(ConfigPath::root()) } else { ConfigPath::new(&folder).ok() })
+        else { return false };
+        let Ok(page) = host.data_files().list(&path, after.as_deref(), 100) else { return false };
+        let Some(last) = page.last() else { return true };
+        if after.as_deref() == Some(last.name.as_str()) { return false; }
+        // SDK pagination ends only on an empty page, not necessarily on a short one.
+        self.dirs.push_front((folder.clone(), depth, Some(last.name.clone())));
+        for e in page {
+            let full = if folder.is_empty() { e.name.clone() } else { format!("{folder}/{}", e.name) };
+            if e.stat.kind == ConfigEntryKind::Folder {
+                if depth < 4 && full != "saved" { self.dirs.push_back((full, depth + 1, None)); }
+            } else if full.ends_with(".json") || full.ends_with(".emotecraft") {
+                self.files.push_back(full);
             }
         }
+        true
     }
 
     /// One step of loading. Called every tick.
     pub fn tick(&mut self, host: &mut dyn ClientHost) {
+        if self.icons_dirty {
+            self.prune_icons(|name| {
+                let Ok(id) = Identifier::parse(name) else { return true };
+                matches!(host.free_dynamic_texture(&id), Ok(()) | Err(DynamicTextureError::Unknown))
+            });
+        }
         if let Some(i) = self.built_in.pop_front() {
             let (name, text) = BUILT_IN[i];
             match load::from_json(text, name) {
                 Ok(emotes) => {
                     for emote in emotes {
                         let icon = Some((format!("rustmotes:icon/{name}"), 256.0));
+                        // Some servers send their offers immediately on join, before our built-ins
+                        // have finished loading. Never show the same UUID twice.
+                        self.entries.retain(|e| e.emote.id() != emote.id());
                         self.entries.push(Entry { emote: shown(host, emote), from: From::BuiltIn, icon });
                     }
                 }
@@ -185,6 +238,15 @@ impl Library {
             self.loaded = true;
             self.open(host);
             self.rescan(host);
+        } else if let Some((folder, depth, after)) = self.dirs.pop_front() {
+            if !self.scan_page(host, folder, depth, after) {
+                // Do not replace a previously loaded library with a partially enumerated one.
+                self.dirs.clear();
+                self.files.clear();
+                self.fresh.clear();
+                self.scanning = false;
+                self.icons_dirty = true;
+            }
         } else if let Some(file) = self.files.pop_front() {
             for (emote, icon) in read_file(host, &file) {
                 if !self.fresh.iter().any(|e| e.emote.id() == emote.id()) {
@@ -194,13 +256,15 @@ impl Library {
             }
         } else if self.scanning {
             self.scanning = false;
-            self.entries.retain(|e| e.from != From::File);
+            self.entries.retain(|e| e.from == From::BuiltIn);
             let fresh = std::mem::take(&mut self.fresh);
             for e in fresh {
                 if self.get(e.emote.id()).is_none() {
                     self.entries.push(e);
                 }
             }
+            self.sync_servers();
+            self.icons_dirty = true;
         }
     }
 
@@ -231,7 +295,7 @@ impl Library {
             }
             // The first start: the emotes that come with Rustmotes, so the wheel is not empty.
             None => {
-                for (i, e) in self.entries.iter().enumerate().take(2 * SLOTS) {
+                for (i, e) in self.entries.iter().filter(|e| e.from == From::BuiltIn).enumerate().take(2 * SLOTS) {
                     self.wheel[i / SLOTS][i % SLOTS] = Some(e.emote.id());
                 }
             }
@@ -296,7 +360,7 @@ struct Icon {
     sprite: (String, f32),
 }
 
-fn make_icon(host: &mut dyn ClientHost, id: u128, file: &[u8], replace: bool) -> Option<(String, f32)> {
+fn make_icon(host: &mut dyn ClientHost, (id, from): (u128, From), file: &[u8], replace: bool) -> Option<(String, f32)> {
     let read = if file.starts_with(b"\x89PNG") {
         crate::png::read(file).map_err(String::from)
     } else {
@@ -313,7 +377,8 @@ fn make_icon(host: &mut dyn ClientHost, id: u128, file: &[u8], replace: bool) ->
             return None;
         }
     };
-    let name = Identifier::parse(&format!("rustmotes:emote/{id:032x}")).ok()?;
+    let source = match from { From::BuiltIn => "built_in", From::File => "file", From::Server => "server" };
+    let name = Identifier::parse(&format!("rustmotes:emote/{source}/{id:032x}")).ok()?;
     let sampler = DynamicTextureSampler::new(DynamicTextureFilter::Linear, DynamicTextureAddress::default());
     let result = if replace {
         match host.update_dynamic_texture(&name, image.width, image.height, &image.rgba) {
@@ -336,15 +401,40 @@ fn make_icon(host: &mut dyn ClientHost, id: u128, file: &[u8], replace: bool) ->
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn local_emotes_take_precedence_and_server_icons_are_freed_when_unused() {
+        use crate::test_host::CameraHost;
+        use std::cell::Cell;
+        use mod_api::CameraType;
+        let mut host = CameraHost(Cell::new(CameraType::FirstPerson));
+        let mut library = Library::default();
+        let emote = load::from_json(include_str!("emotes/cat.json"), "cat").unwrap().remove(0);
+        let id = emote.id();
+        library.add(&mut host, emote.clone(), None, From::Server);
+        assert_eq!(library.get(id).unwrap().from, From::Server);
+        library.tick(&mut host); // Cat built-in replaces the early remote offer.
+        assert_eq!(library.entries.iter().filter(|e| e.emote.id()==id).count(), 1);
+        assert_eq!(library.get(id).unwrap().from, From::BuiltIn);
+        let sprite = ("server-icon".to_owned(), 64.0);
+        library.icon((id, From::Server), b"file", |_| Some(sprite.clone()));
+        library.server_offers.get_mut(&id).unwrap().icon = Some(sprite);
+        library.prune_icons(|_| panic!("still referenced"));
+        library.left_server();
+        let mut freed = Vec::new();
+        library.prune_icons(|name| { freed.push(name.to_owned()); true });
+        assert_eq!(freed, ["server-icon"]);
+        assert_eq!(library.get(id).unwrap().from, From::BuiltIn);
+    }
     #[test]
     fn rescanning_icons_retries_failures_and_updates_changed_files() {
         let mut library = Library::default();
-        assert_eq!(library.icon(1, b"broken", |replace| { assert!(!replace); None }), None);
+        assert_eq!(library.icon((1, From::File), b"broken", |replace| { assert!(!replace); None }), None);
         let good = ("icon".to_owned(), 64.0);
-        assert_eq!(library.icon(1, b"fixed", |replace| { assert!(!replace); Some(good.clone()) }), Some(good.clone()));
-        assert_eq!(library.icon(1, b"fixed", |_| panic!("unchanged icon re-uploaded")), Some(good.clone()));
-        assert_eq!(library.icon(1, b"broken again", |replace| { assert!(replace); None }), None);
+        assert_eq!(library.icon((1, From::File), b"fixed", |replace| { assert!(!replace); Some(good.clone()) }), Some(good.clone()));
+        assert_eq!(library.icon((1, From::File), b"fixed", |_| panic!("unchanged icon re-uploaded")), Some(good.clone()));
+        assert_eq!(library.icon((1, From::File), b"broken again", |replace| { assert!(replace); None }), None);
         let resized = ("icon".to_owned(), 128.0);
-        assert_eq!(library.icon(1, b"fixed again", |replace| { assert!(replace); Some(resized.clone()) }), Some(resized));
+        assert_eq!(library.icon((1, From::File), b"fixed again", |replace| { assert!(replace); Some(resized.clone()) }), Some(resized));
     }
 }

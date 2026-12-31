@@ -192,7 +192,7 @@ pub fn play(peer: &Peer, emote: &Emote, tick: f32, player: Option<u128>) -> Opti
 
 /// Whether a packet of [`play`] carries a song: it is the last part, after the ones that always go.
 pub fn has_song(packet: &[u8], player: Option<u128>) -> bool {
-    packet[5] > 1 + u8::from(player.is_some())
+    packet.get(5).is_some_and(|n| *n > 1 + u8::from(player.is_some()))
 }
 
 pub fn stop(peer: &Peer, emote: u128, player: Option<u128>) -> Vec<u8> {
@@ -246,9 +246,10 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
                 Err(why) => eprintln!("[rustmotes] a song was left out: {why}"),
             },
             ICON => {
-                let n = b.i32()?;
-                // The size of a JPEG XL is negative, that of a PNG positive.
-                if n > 0 || (n < 0 && version >= 0x13) {
+                // An icon is optional. A broken icon must not discard the entire emote.
+                if let Ok(n) = b.i32()
+                    && (n > 0 || (n < 0 && version >= 0x13))
+                {
                     icon = b.bytes(n.unsigned_abs() as usize).ok().map(<[u8]>::to_vec);
                 }
             }
@@ -265,7 +266,7 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
             let (Some((tick, anim)), Some(player)) = (anim, player) else {
                 return bad("an emote without its animation or its player");
             };
-            let tick = if tick.is_finite() { tick } else { 0.0 };
+            let tick = if tick.is_finite() { tick.max(0.0) } else { 0.0 };
             Some(Received::Play { player, anim, song, tick, forced })
         }
         STOP => match (stopped, player) {
@@ -279,4 +280,20 @@ pub fn read(bytes: &[u8]) -> Res<Option<Received>> {
         REMOVE => Some(Received::Withdraw(removed)),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod bugfix_tests {
+    use super::*;
+    #[test]
+    fn a_truncated_optional_icon_does_not_discard_the_emote() {
+        let e = crate::anim::load::from_json(include_str!("emotes/cat.json"), "cat").unwrap().remove(0);
+        let bytes = Packet::new(FILE, PROTOCOL)
+            .part(ANIMATION, codec::VERSION, |w| { w.f32(0.0); codec::write(w, &e.anim, codec::VERSION); })
+            .part(ICON, 0x13, |w| w.u8(42)).done();
+        assert!(matches!(read(&bytes).unwrap(), Some(Received::Offer { emote, icon: None }) if emote.id()==e.id()));
+        assert!(!has_song(&[], None));
+        let p = play(&Peer::default(), &e, -100.0, Some(1)).unwrap();
+        assert!(matches!(read(&p).unwrap(), Some(Received::Play { tick, .. }) if tick == 0.0));
+    }
 }

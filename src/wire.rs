@@ -62,6 +62,9 @@ impl<'a> Reader<'a> {
         let mut out = 0u32;
         for i in 0..5 {
             let b = self.u8()?;
+            if i == 4 && b & 0xF0 != 0 {
+                return bad("varint exceeds 32 bits");
+            }
             out |= u32::from(b & 0x7F) << (7 * i);
             if b & 0x80 == 0 {
                 return Ok(out as i32);
@@ -154,4 +157,17 @@ pub fn parse_uuid(s: &str) -> Option<u128> {
         out = (out << bits) | (v & ((1 << bits) - 1));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overflowing_varints_are_refused_but_signed_values_roundtrip() {
+        assert!(Reader::new(&[0x80,0x80,0x80,0x80,0x10]).varint().is_err());
+        for v in [i32::MIN, -1, 0, 127, 128, i32::MAX] {
+            let mut w = Writer::default(); w.varint(v);
+            assert_eq!(Reader::new(&w.0).varint().unwrap(), v);
+        }
+    }
 }

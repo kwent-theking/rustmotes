@@ -144,6 +144,19 @@ fn preview(emote: &Emote, moving: Option<u64>) -> Option<Moment> {
 }
 
 impl Ui {
+    pub fn world_left(&mut self) -> bool {
+        // Preserve local wheel/key changes even if logout happens before the tick that
+        // would normally save them. Cancel only the obsolete screen actions.
+        let save = self.todo.iter().any(|t| matches!(t, Todo::Save));
+        self.todo.clear();
+        self.hits.clear();
+        self.over = None;
+        self.waiting = None;
+        self.bar = None;
+        self.selected = None;
+        save
+    }
+
     pub fn open(&mut self, host: &dyn ClientHost, page: Page) {
         self.page = page;
         self.opened = host.millis();
@@ -152,6 +165,8 @@ impl Ui {
         self.waiting = None;
         self.bar = None;
         self.scroll = 0.0;
+        self.most = 0.0;
+        self.view = [0.0; 4];
         self.widgets = Widgets::new();
         let mut field = TextField::new([0.0, 0.0, 200.0, 20.0], 64);
         field.message = say(host, "gui.recipebook.search_hint");
@@ -510,7 +525,7 @@ impl Ui {
         before: Option<(u128, u64)>,
     ) {
         let [w, h] = d.size();
-        if self.waiting.is_some_and(|t| host.millis() > t + KEY_WAIT) {
+        if self.waiting.is_some_and(|t| host.millis().saturating_sub(t) > KEY_WAIT) {
             self.waiting = None;
         }
         d.draw_menu_background([0.0, 0.0, w, h], true);
@@ -584,16 +599,27 @@ impl Ui {
         self.over = None;
     }
 
+    fn terminal_pending(&self) -> bool {
+        self.todo.iter().any(|t| matches!(t, Todo::Close | Todo::Play(_)))
+    }
+
+    // Input hooks may run more than once before the next game tick (e.g. click and the
+    // held wheel key's release). The first terminal action wins, without sending two emotes.
+    fn terminal(&mut self, todo: Todo) -> bool {
+        if self.terminal_pending() { return false; }
+        self.todo.push(todo);
+        true
+    }
+
     fn pick(&mut self, library: &Library, slot: usize) -> bool {
         let emote = library.wheel[self.wheel_page][slot].and_then(|id| library.get(id));
-        self.todo.extend(emote.map(|e| Todo::Play(e.emote.clone())));
-        emote.is_some()
+        emote.is_some_and(|e| self.terminal(Todo::Play(e.emote.clone())))
     }
 
     /// Goes back to the page before this one, or closes the wheel.
     fn back(&mut self, host: &dyn ClientHost) {
         match self.page {
-            Page::Wheel => self.todo.push(Todo::Close),
+            Page::Wheel => { self.terminal(Todo::Close); }
             Page::List => self.open(host, Page::Wheel),
             Page::Settings => self.open(host, Page::List),
         }
@@ -601,7 +627,7 @@ impl Ui {
 
     fn bind(&mut self, library: &mut Library, key: &str) {
         self.waiting = None;
-        if let Some(id) = self.selected {
+        if let Some(id) = self.selected.filter(|id| library.get(*id).is_some()) {
             library.keys.retain(|(k, e)| k != key && *e != id);
             library.keys.push((key.to_owned(), id));
             self.todo.push(Todo::Save);
@@ -616,6 +642,7 @@ impl Ui {
         button: i32,
         modifiers: u32,
     ) {
+        if self.terminal_pending() { return; }
         let hit = self.hit(at);
         let field = self.widgets.mouse_pressed(host, at, button, modifiers);
         if field.handled() || button > 1 {
@@ -632,11 +659,11 @@ impl Ui {
         }
         let sound = match hit {
             Hit::Slot(i) if self.page == Page::Settings => {
-                if let Some(id) = self.selected {
+                if let Some(id) = self.selected.filter(|id| library.get(*id).is_some()) {
                     library.wheel[self.wheel_page][i] = Some(id);
                     self.todo.push(Todo::Save);
-                }
-                self.selected.is_some()
+                    true
+                } else { false }
             }
             Hit::Slot(i) => self.pick(library, i),
             Hit::Turn(by) => {
@@ -648,10 +675,7 @@ impl Ui {
                 self.waiting = None;
                 true
             }
-            Hit::Row(id) => {
-                self.todo.extend(library.get(id).map(|e| Todo::Play(e.emote.clone())));
-                true
-            }
+            Hit::Row(id) => library.get(id).is_some_and(|e| self.terminal(Todo::Play(e.emote.clone()))),
             Hit::Bar => {
                 self.bar = Some(at[1]);
                 false
@@ -724,6 +748,10 @@ impl Ui {
     }
 
     pub fn key_pressed(&mut self, host: &dyn ClientHost, library: &mut Library, key: &str, modifiers: u32) {
+        if self.terminal_pending() { return; }
+        if self.waiting.is_some_and(|t| host.millis().saturating_sub(t) > KEY_WAIT) {
+            self.waiting = None;
+        }
         if self.waiting.is_some() {
             if key == "key.keyboard.escape" {
                 self.waiting = None;
@@ -749,7 +777,7 @@ impl Ui {
             return;
         }
         if crate::is_wheel_key(host, key) && !crate::holds(host) {
-            self.todo.push(Todo::Close);
+            self.terminal(Todo::Close);
         } else if host.setting_bool("wheel_keys") != Some(false) {
             match key {
                 "key.keyboard.left" => self.turn_page(-1),
@@ -770,7 +798,7 @@ impl Ui {
         if let Some(Hit::Slot(i)) = self.hit(at) && self.pick(library, i) {
             return;
         }
-        self.todo.push(Todo::Close);
+        self.terminal(Todo::Close);
     }
 
     pub fn key_released(&mut self, host: &dyn ClientHost, library: &Library, key: &str, at: [f32; 2]) {
@@ -831,20 +859,27 @@ fn person(
     }
 }
 
-fn close(host: &mut dyn ClientHost) {
+fn close(host: &mut dyn ClientHost) -> bool {
+    // The game may replace the wheel with a death/inventory/link screen before this
+    // queued action reaches the next tick. Never grab that other screen's cursor.
+    if host.mod_screen() != Some(crate::ID) || host.observed_screen_id().is_some_and(|s| s.id == "link_prompt") {
+        return false;
+    }
     host.mod_screen_close(crate::ID);
     // The game takes the pointer back as the screen closes, but only while its window is focused. Someone who
     // switched windows first would return to a free pointer in the world, so this asks again for that moment.
     host.set_mouse_grabbed(true);
+    true
 }
 
 pub fn run(todo: Todo, host: &mut dyn ClientHost, game: &mut Game) {
     match todo {
-        Todo::Close => close(host),
+        Todo::Close => { close(host); }
         Todo::Play(emote) => {
-            close(host);
-            // The game told the player why, if it did not play.
-            let _ = game.play(host, &emote);
+            if close(host) {
+                // The game told the player why, if it did not play.
+                let _ = game.play(host, &emote);
+            }
         }
         Todo::Folder => {
             if !host.open_folder(ClientFolder::Data) {
@@ -883,6 +918,29 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn multiple_terminal_inputs_in_one_tick_only_queue_one_action() {
+        let mut ui = Ui::default();
+        let mut host = CameraHost(Cell::new(CameraType::FirstPerson));
+        let mut library = Library::default();
+        library.tick(&mut host);
+        let cat = library.entries[0].emote.id();
+        library.wheel[0][0] = Some(cat);
+        assert!(ui.pick(&library, 0));
+        assert!(!ui.pick(&library, 0));
+        ui.release_wheel(&library, [0.0, 0.0]);
+        ui.back(&host);
+        assert!(matches!(ui.todo.as_slice(), [Todo::Play(e)] if e.id() == cat));
+        ui.todo.clear();
+        ui.selected = Some(u128::MAX);
+        ui.bind(&mut library, "key.keyboard.n");
+        assert!(library.keys.is_empty());
+        ui.todo.extend([Todo::Save, Todo::Close]);
+        assert!(ui.world_left());
+        assert!(ui.todo.is_empty());
+        assert!(!ui.world_left());
+    }
     #[test]
     fn page_and_pointer_changes_cannot_release_the_old_emote() {
         let mut ui = Ui::default();

@@ -199,13 +199,14 @@ fn math(name: &str, a: f32, b: f32, c: f32) -> f32 {
 }
 
 pub fn parse(text: &str) -> Result<Vec<Expr>, String> {
-    let mut p = Parser { s: text.as_bytes(), at: 0, depth: 0 };
+    let mut p = Parser { s: text.as_bytes(), at: 0, depth: 0, branches: 0 };
     let mut out = Vec::new();
     loop {
         while p.eat(";") {}
         if p.at == p.s.len() {
             return Ok(out);
         }
+        p.branches = 0;
         out.push(p.expr(0)?);
         if p.at != p.s.len() && !p.eat(";") {
             return Err(format!("cannot read '{text}' from character {}", p.at));
@@ -217,9 +218,17 @@ struct Parser<'a> {
     s: &'a [u8],
     at: usize,
     depth: usize,
+    // Left-associative operators and postfix accesses deepen the AST without
+    // recursing in the parser. Bound its constructed branches too.
+    branches: usize,
 }
 
 impl Parser<'_> {
+    fn branch(&mut self) -> Result<(), String> {
+        self.branches += 1;
+        if self.branches >= MAX_DEPTH { Err("expression nested too deep".into()) } else { Ok(()) }
+    }
+
     fn eat(&mut self, w: &str) -> bool {
         self.space();
         let yes = self.s[self.at..].starts_with(w.as_bytes());
@@ -263,6 +272,7 @@ impl Parser<'_> {
                 break;
             }
             self.at += text.len();
+            self.branch()?;
             if op as u8 == CONDITIONAL {
                 let yes = self.expr(0)?;
                 let no = if self.eat(":") { self.expr(0)? } else { Expr::Num(0.0) };
@@ -278,9 +288,11 @@ impl Parser<'_> {
     fn unary(&mut self) -> Result<Expr, String> {
         self.space();
         if self.eat("!") {
+            self.branch()?;
             return Ok(Expr::Unary(0, Box::new(self.expr(1500)?)));
         }
         if self.eat("-") {
+            self.branch()?;
             return Ok(match self.expr(1500)? {
                 Expr::Num(n) => Expr::Num(-n),
                 e => Expr::Unary(1, Box::new(e)),
@@ -318,6 +330,7 @@ impl Parser<'_> {
             Some(c) if c.is_ascii_alphabetic() => {
                 let name = self.word();
                 if name == "return" {
+                    self.branch()?;
                     return Ok(Expr::Unary(2, Box::new(self.expr(0)?)));
                 }
                 let mut e = match name.as_str() {
@@ -327,8 +340,10 @@ impl Parser<'_> {
                 };
                 loop {
                     if self.eat(".") {
+                        self.branch()?;
                         e = Expr::Access(Box::new(e), self.word());
                     } else if self.eat("(") {
+                        self.branch()?;
                         let mut args = Vec::new();
                         while !self.eat(")") {
                             args.push(self.expr(0)?);
@@ -344,5 +359,18 @@ impl Parser<'_> {
             }
             _ => Err("no value".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    #[test]
+    fn flat_operator_and_postfix_chains_cannot_escape_ast_depth_limit() {
+        assert!(parse(&vec!["1"; 130].join("+")).is_err());
+        assert!(parse(&format!("query{}", ".a".repeat(130))).is_err());
+        let parsed = parse(&vec!["1"; 120].join("+")).unwrap();
+        let mut w = Writer::default(); write_list(&mut w, &parsed);
+        assert_eq!(read_list(&mut Reader::new(&w.0), 0).unwrap(), parsed);
     }
 }

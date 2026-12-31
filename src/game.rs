@@ -16,6 +16,9 @@ use std::sync::Arc;
 
 /// How long a server has to answer, in ticks.
 const PATIENCE: u32 = 100;
+/// Remote tracking can resume, but absent players' looping emotes and textures must not
+/// accumulate forever. A 20-minute window matches the upstream pending-animation limit.
+const DETACHED_TICKS: f64 = 24_000.0;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Server {
@@ -38,12 +41,38 @@ struct Active {
     /// The player in the world, once drawn.
     entity: Option<EntityRef>,
     shown: Shown,
+    last_seen: f64,
 }
 
 impl Active {
-    fn new(playing: Playing, song: Option<Arc<Song>>, forced: bool) -> Self {
+    fn new(playing: Playing, song: Option<Arc<Song>>, forced: bool, now: f64) -> Self {
         let shown = Shown::new(&playing.anim);
-        Self { playing, forced, voice: song.map(Voice::new), entity: None, shown }
+        Self { playing, forced, voice: song.map(Voice::new), entity: None, shown, last_seen: now }
+    }
+}
+
+#[derive(Default)]
+struct RemotePlay {
+    /// The emote the server is known to have: sent by us, or explicitly started by it.
+    sent: Option<u128>,
+    pending_stop: bool,
+}
+
+impl RemotePlay {
+    fn sent(&mut self, id: u128) { self.sent = Some(id); self.pending_stop = false; }
+    fn server_play(&mut self, id: u128, forced: bool) -> bool {
+        if forced { self.clear(); }
+        else if self.pending_stop && self.sent == Some(id) {
+            // A delayed echo of the emote we are retiring must not undo a local-only
+            // replacement or cancel the pending stop.
+            return false;
+        } else { self.sent(id); }
+        true
+    }
+    fn stop(&mut self) { self.pending_stop = self.sent.is_some(); }
+    fn clear(&mut self) { *self = Self::default(); }
+    fn flush(&mut self, send: impl FnOnce(u128) -> bool) {
+        if self.pending_stop && let Some(id) = self.sent && send(id) { self.clear(); }
     }
 }
 
@@ -54,6 +83,7 @@ pub struct Game {
     pub server: Server,
     pub library: Library,
     me: u128,
+    remote: RemotePlay,
     players: HashMap<u128, Active>,
     music: Music,
     /// The camera the player had before an emote, and the one Rustmotes gave it.
@@ -82,7 +112,11 @@ fn send(host: &mut dyn ClientHost, channel: &str, data: &[u8]) -> Result<(), mod
 }
 
 impl Game {
-    pub fn joined(&mut self, uuid: u128) {
+    pub fn joined(&mut self, host: &dyn ClientHost, uuid: u128) {
+        // Reconfiguration/respawn can create a new session before an old logout callback.
+        self.restore_camera(host);
+        self.library.left_server();
+        self.remote.clear();
         self.me = uuid;
         self.players.clear();
         self.server = Server::Joined;
@@ -90,6 +124,7 @@ impl Game {
 
     pub fn left(&mut self, host: &dyn ClientHost) {
         self.restore_camera(host);
+        self.remote.clear();
         self.players.clear();
         self.library.left_server();
         self.server = Server::None;
@@ -111,16 +146,25 @@ impl Game {
             return;
         }
         self.ticks += 1.0;
-        let now = self.ticks;
-        self.players.retain(|_, a| a.playing.moment(now).is_some());
+        self.expire_players();
         self.sing(host);
         if self.playing_self().is_some() {
             if !may_play(host) {
                 self.stop(host);
             }
-        } else if self.camera.is_some() {
+        } else {
             self.restore_camera(host);
+            self.remote.stop();
         }
+        if self.remote.pending_stop && (self.ticks as u64).is_multiple_of(20) {
+            self.flush_remote_stop(host);
+        }
+    }
+
+    fn expire_players(&mut self) {
+        let (now, me) = (self.ticks, self.me);
+        self.players.retain(|id, a| a.playing.moment(now).is_some()
+            && (*id == me || a.entity.is_some() || now - a.last_seen <= DETACHED_TICKS));
     }
 
     /// Asks the server whether it has Emotecraft, and tells the player.
@@ -172,12 +216,15 @@ impl Game {
             }
             Received::Play { player, anim, song, tick, forced } => {
                 let playing = Playing::new(anim, self.ticks, tick);
-                self.players.insert(player, Active::new(playing, song, forced && player == self.me));
+                let id = playing.anim.id;
+                if player == self.me && !self.remote.server_play(id, forced) { return; }
+                self.players.insert(player, Active::new(playing, song, forced && player == self.me, self.ticks));
                 if player == self.me {
                     self.turn_camera(host);
                 }
             }
             Received::Stop { player, emote, forced } => {
+                if player == self.me && self.remote.sent == Some(emote) { self.remote.clear(); }
                 if self.players.get(&player).is_some_and(|a| a.playing.anim.id == emote) {
                     self.players.remove(&player);
                     if player == self.me {
@@ -213,6 +260,7 @@ impl Game {
         if !may_play(host) {
             return Err(Refused::Moving);
         }
+        let mut sent = false;
         if let Server::Has(peer) = &self.server
             && peer.takes_emotes()
         {
@@ -222,31 +270,44 @@ impl Game {
                     if songs && emote.song.is_some() && !proto::has_song(&bytes, self.named()) {
                         toast(host, "emotecraft.song_too_big_to_send");
                     }
-                    if let Err(e) = send(host, proto::CHANNEL, &bytes) {
-                        eprintln!("[rustmotes] the emote was not sent: {e:?}");
+                    match send(host, proto::CHANNEL, &bytes) {
+                        Ok(()) => sent = true,
+                        Err(e) => eprintln!("[rustmotes] the emote was not sent: {e:?}"),
                     }
                 }
                 None => toast(host, "rustmotes.too_big"),
             }
         }
+        if sent { self.remote.sent(emote.id()); }
+        else {
+            // A local-only replacement must retire the previously relayed emote, not
+            // leave every other client playing the old loop forever.
+            self.remote.stop();
+            self.flush_remote_stop(host);
+        }
         let playing = Playing::new(emote.anim.clone(), self.ticks, 0.0);
-        self.players.insert(self.me, Active::new(playing, emote.song.clone(), false));
+        self.players.insert(self.me, Active::new(playing, emote.song.clone(), false, self.ticks));
         self.turn_camera(host);
         Ok(())
     }
 
     /// Stops the player's own emote. False when there is none, or the server forces it.
     pub fn stop(&mut self, host: &mut dyn ClientHost) -> bool {
-        let Some(a) = self.players.get(&self.me).filter(|a| !a.forced) else { return false };
-        let id = a.playing.anim.id;
+        if self.players.get(&self.me).is_none_or(|a| a.forced) { return false; }
         self.players.remove(&self.me);
-        if let Server::Has(peer) = &self.server {
-            if let Err(e) = send(host, proto::CHANNEL, &proto::stop(peer, id, self.named())) {
-                eprintln!("[rustmotes] the stop was not sent: {e:?}");
-            }
-        }
+        self.remote.stop();
+        self.flush_remote_stop(host);
         self.restore_camera(host);
         true
+    }
+
+    fn flush_remote_stop(&mut self, host: &mut dyn ClientHost) {
+        let named = self.named();
+        let Server::Has(peer) = &self.server else { return };
+        self.remote.flush(|id| match send(host, proto::CHANNEL, &proto::stop(peer, id, named)) {
+            Ok(()) => true,
+            Err(e) => { eprintln!("[rustmotes] the stop was not sent: {e:?}"); false }
+        });
     }
 
     fn turn_camera(&mut self, host: &dyn ClientHost) {
@@ -292,6 +353,7 @@ impl Game {
     pub fn seen(&mut self, player: u128, entity: EntityRef) {
         if let Some(a) = self.players.get_mut(&player) {
             a.entity = Some(entity);
+            a.last_seen = self.ticks;
         }
     }
 
@@ -304,6 +366,7 @@ impl Game {
         {
             active.entity = None;
             active.shown.entity = None;
+            active.last_seen = self.ticks;
         }
     }
 
@@ -408,6 +471,48 @@ mod tests {
     use mod_api::WorldEpoch;
     use std::cell::Cell;
 
+
+    #[test]
+    fn pending_stop_targets_only_the_last_successfully_sent_emote() {
+        let mut remote = RemotePlay::default();
+        remote.sent(10);
+        remote.stop(); // A new emote is local-only, not sent.
+        remote.flush(|id| { assert_eq!(id, 10); false });
+        assert_eq!(remote.sent, Some(10));
+        remote.flush(|id| { assert_eq!(id, 10); true });
+        assert!(remote.sent.is_none());
+        remote.sent(20);
+        remote.stop();
+        remote.sent(30); // A successful replacement invalidates a pending stop.
+        remote.flush(|_| panic!("would stop replacement"));
+        assert_eq!(remote.sent, Some(30));
+        remote.stop();
+        assert!(!remote.server_play(30, false)); // A delayed echo cannot undo the stop.
+        assert!(remote.pending_stop);
+        assert!(remote.server_play(40, false)); // A non-forced server play is stoppable.
+        remote.stop();
+        remote.flush(|id| { assert_eq!(id, 40); true });
+        assert!(remote.sent.is_none());
+        assert!(remote.server_play(50, true)); // Forced playback only the server can stop.
+        assert!(remote.sent.is_none());
+    }
+
+    #[test]
+    fn detached_looping_players_expire_without_retiring_active_or_local_players() {
+        let mut game = Game::default();
+        game.me = 1;
+        let emote = crate::anim::load::from_json(include_str!("emotes/cat.json"), "cat").unwrap().remove(0);
+        for id in [1, 2, 3] {
+            let mut active = Active::new(Playing::new(emote.anim.clone(), 0.0, 0.0), None, false, 0.0);
+            if id == 3 { active.entity = Some(EntityRef::new(WorldEpoch::new(1), 3)); }
+            game.players.insert(id, active);
+        }
+        game.ticks = DETACHED_TICKS + 1.0;
+        game.expire_players();
+        assert!(game.players.contains_key(&1));
+        assert!(!game.players.contains_key(&2));
+        assert!(game.players.contains_key(&3));
+    }
     #[test]
     fn disconnect_restores_only_the_camera_the_mod_changed() {
         let mut game = Game::default();
@@ -430,7 +535,7 @@ mod tests {
         let id = EntityRef::new(WorldEpoch::new(1), 42);
         let replacement = EntityRef::new(WorldEpoch::new(1), 50);
         for (player, current) in [(1, id), (2, replacement)] {
-            let mut active = Active::new(Playing::new(emote.anim.clone(), 0.0, 0.0), None, false);
+            let mut active = Active::new(Playing::new(emote.anim.clone(), 0.0, 0.0), None, false, 0.0);
             active.entity = Some(current);
             active.shown.entity = Some(current.id());
             game.players.insert(player, active);

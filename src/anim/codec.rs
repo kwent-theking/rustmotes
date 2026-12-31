@@ -149,12 +149,15 @@ fn read_rest(r: &mut Reader<'_>, version: u8, mut anim: Animation) -> Res<Animat
     let instructions = list(r, |r| Ok((r.f32()?, r.string()?)))?;
     let customs = list(r, |r| Ok((r.string()?, read_custom(r, version)?)))?;
     let parents = list(r, |r| Ok((r.string()?, r.string()?)))?;
-    let finite = |v: Option<f32>| v.is_none_or(f32::is_finite);
+    let valid_time = |v: Option<f32>| v.is_none_or(|t| t.is_finite() && (0.0..=anim.length).contains(&t));
     let back = if let Loop::Return(t) = anim.loops { t } else { 0.0 };
     if !anim.length.is_finite()
-        || !finite(anim.begin)
-        || !finite(anim.end)
-        || !(0.0..=anim.length.max(0.0)).contains(&back)
+        || anim.length < 0.0
+        || !valid_time(anim.begin)
+        || !valid_time(anim.end)
+        || anim.begin.zip(anim.end).is_some_and(|(b, e)| b > e)
+        || !(0.0..=anim.length).contains(&back)
+        || anim.bones.iter().flat_map(|(_, b)| b).any(|c| !c.last_time().is_finite())
     {
         return bad("the animation's times make no sense");
     }
@@ -439,6 +442,22 @@ fn write_channel(w: &mut Writer, channel: &Channel) {
         if has_args {
             w.varint(f.args.len() as i32);
             f.args.iter().for_each(|a| expr::write_list(w, a));
+        }
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_wire_animation_times_are_rejected() {
+        for (length, begin, end) in [(-1.0, None, None), (10.0, Some(-1.0), None),
+            (10.0, Some(9.0), Some(2.0)), (10.0, None, Some(11.0))] {
+            let anim = Animation { length, begin, end, ..EMPTY };
+            let mut w = Writer::default();
+            write(&mut w, &anim, VERSION);
+            assert!(read(&mut Reader::new(&w.0), VERSION).is_err());
         }
     }
 }

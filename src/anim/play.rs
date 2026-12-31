@@ -503,6 +503,24 @@ impl Matrix {
                 for value in col { *value /= length; }
             }
         }
+        // A single collapsed scale axis still leaves two visible basis vectors. Restore
+        // its direction for angle extraction without changing its actual zero scale.
+        let mut missing = c.iter().enumerate().filter_map(|(i, v)| (*v == [0.0; 3]).then_some(i));
+        if let (Some(i), None) = (missing.next(), missing.next()) {
+            let (a, b) = (c[(i+1)%3], c[(i+2)%3]);
+            c[i] = [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+        }
+        // A reflected parent has an improper rotation matrix. Preserve its handedness in
+        // the scale (on X) instead of interpreting the reflection as an extra half-turn.
+        let cross = [
+            c[1][1] * c[2][2] - c[1][2] * c[2][1],
+            c[1][2] * c[2][0] - c[1][0] * c[2][2],
+            c[1][0] * c[2][1] - c[1][1] * c[2][0],
+        ];
+        if c[0].iter().zip(cross).map(|(a, b)| a * b).sum::<f32>() < 0.0 {
+            c[0] = c[0].map(|v| -v);
+            bone[SCALE] = -bone[SCALE];
+        }
         bone[ROT] = c[1][2].atan2(c[2][2]);
         bone[ROT + 1] = (-c[0][2]).atan2(c[0][0].hypot(c[0][1]));
         bone[ROT + 2] = c[0][1].atan2(c[0][0]);
@@ -513,10 +531,13 @@ impl Matrix {
 /// turns, model pixels for moves). A client may only send so much in one packet.
 pub fn simplified(anim: &Animation, by: f32) -> Animation {
     let mut out = anim.clone();
+    // Per send attempt, at most this many samples across all channels. Large animations can
+    // still play locally rather than allocating an enormous vector on Minecraft's main thread.
+    let mut left = 65_536usize;
     for (_, bone) in &mut out.bones {
         for (i, channel) in bone.iter_mut().enumerate() {
             let by = if (POS..super::SCALE).contains(&i) { by * 8.0 } else { by };
-            if let Some(fewer) = refit(anim, channel, i < POS || i == BEND, by) {
+            if let Some(fewer) = refit(anim, channel, i < POS || i == BEND, by, &mut left) {
                 *channel = fewer;
             }
         }
@@ -524,13 +545,13 @@ pub fn simplified(anim: &Animation, by: f32) -> Animation {
     out
 }
 
-fn refit(anim: &Animation, c: &Channel, turns: bool, by: f32) -> Option<Channel> {
+fn refit(anim: &Animation, c: &Channel, turns: bool, by: f32, budget: &mut usize) -> Option<Channel> {
     let n = c.frames.len();
     let plain = |f: &super::Keyframe| {
         matches!(f.end, Value::Num(_))
             && f.args.iter().flatten().all(|e| matches!(e, super::expr::Expr::Num(_)))
     };
-    if n < 3 || !c.frames.iter().all(plain) {
+    if n < 3 || n > 8192 || n > *budget || !c.frames.iter().all(plain) {
         return None;
     }
     // The first keyframe eases in and the last one out; a loop's seam eases into the one it returns to.
@@ -540,8 +561,22 @@ fn refit(anim: &Animation, c: &Channel, turns: bool, by: f32) -> Option<Channel>
     if into + 1 >= last {
         return None;
     }
+    // Do not smear step/constant jumps (or same-tick changes) into a smooth segment.
+    // The prefix and suffix below stay byte-identical; unchanged-value steps are safe.
+    if c.frames[into+1..=last].iter().any(|f|
+        (f.length == 0.0 || matches!(f.easing, easing::CONSTANT | easing::STEP)) && f.start != f.end
+    ) { return None; }
     let (from, to) = (c.ends[into], c.ends[last]);
-    let mut times: Vec<f32> = (from.ceil() as i32..=to as i32).map(|t| t as f32).collect();
+    // Up to 8192 samples per channel, including its original keyframes; reject times that
+    // cannot represent each whole tick as an f32. Never cast a huge duration into a tick range.
+    if !from.is_finite() || !to.is_finite() || from < 0.0 || to <= from || to >= 16_777_216.0 {
+        return None;
+    }
+    let whole = (to.floor() - from.ceil() + 1.0).max(0.0) as usize;
+    let cost = whole.checked_add(last - into + 1)?;
+    if cost > 8192 || cost > *budget { return None; }
+    *budget -= cost;
+    let mut times: Vec<f32> = (from.ceil() as u32..=to as u32).map(|t| t as f32).collect();
     times.extend(&c.ends[into..=last]);
     times.sort_by(f32::total_cmp);
     times.dedup();
@@ -559,10 +594,7 @@ fn refit(anim: &Animation, c: &Channel, turns: bool, by: f32) -> Option<Channel>
     let mut frames = c.frames[..=into].to_vec();
     let mut a = 0;
     while a + 1 < points.len() {
-        let mut b = a + 1;
-        while b + 1 < points.len() && fits(&points[a..=b + 1], by) {
-            b += 1;
-        }
+        let b = fitted_end(&points, a, by);
         let start = frames.last().map(|f| f.end.clone())?;
         frames.push(super::Keyframe {
             length: points[b].0 - points[a].0,
@@ -577,15 +609,92 @@ fn refit(anim: &Animation, c: &Channel, turns: bool, by: f32) -> Option<Channel>
     (frames.len() < n || c.frames.iter().any(|f| !f.args.is_empty())).then(|| Channel::new(frames))
 }
 
-fn fits(points: &[(f32, f32)], by: f32) -> bool {
-    let (a, b) = (points[0], points[points.len() - 1]);
-    points.iter().all(|p| (lerp(a.1, b.1, (p.0 - a.0) / (b.0 - a.0)) - p.1).abs() <= by)
+// Every intermediate sample constrains the slope a segment from `a` may have.
+// Maintain the intersection of those intervals in one forward scan, rather than
+// rescanning the whole segment for every candidate endpoint (quadratic on long clips).
+fn fitted_end(points: &[(f32, f32)], a: usize, by: f32) -> usize {
+    let (time, value) = (f64::from(points[a].0), f64::from(points[a].1));
+    let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
+    let mut b = a + 1;
+    for (i, p) in points.iter().enumerate().skip(a + 1) {
+        let dt = f64::from(p.0) - time;
+        let dv = f64::from(p.1) - value;
+        let slope = dv / dt;
+        if i > a + 1 && (!slope.is_finite() || slope < low || slope > high) { break; }
+        b = i;
+        low = low.max((dv - f64::from(by)) / dt);
+        high = high.min((dv + f64::from(by)) / dt);
+    }
+    b
 }
 
 #[cfg(test)]
 mod visual_tests {
     use super::*;
 
+
+
+
+    #[test]
+    fn simplifier_preserves_discontinuous_step_channels() {
+        let frames = (0..5).map(|i| super::super::Keyframe {
+            length: 1.0, start: Value::Num(i as f32), end: Value::Num(i as f32 + 1.0),
+            easing: easing::CONSTANT, args: Vec::new(),
+        }).collect();
+        let channel = Channel::new(frames);
+        let anim = super::super::load::from_json(r#"{"animations":{"step":{"loop":true,"animation_length":1}}}"#, "step").unwrap().remove(0).anim;
+        assert!(refit(&anim, &channel, false, 0.01, &mut 65536).is_none());
+    }
+
+    #[test]
+    fn parent_reflections_preserve_the_childs_handedness() {
+        for scale in [[-1.0, 1.0, 1.0], [1.0, -2.0, 3.0], [1.0, 2.0, -3.0], [-1.0, -2.0, 3.0], [0.0, 2.0, 3.0], [1.0, 0.0, 3.0], [1.0, 2.0, 0.0]] {
+            let mut parent = Matrix::translation([0.0; 3]);
+            for (axis, angle) in [(2, 0.4), (1, 0.3), (0, 0.2)] { parent.turn(axis, angle); }
+            parent.scale(scale);
+            let mut child = IDENTITY;
+            parent.apply(&mut child, [0.0; 3]);
+            let mut actual = Matrix::translation([0.0; 3]);
+            actual.pose(&child);
+            actual.scale([child[SCALE], child[SCALE+1], child[SCALE+2]]);
+            for (have, want) in actual.c.iter().flatten().zip(parent.c.iter().flatten()) {
+                assert!((have - want).abs() < 1e-5, "{scale:?}: {have} != {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_simplification_is_bounded_before_allocating_samples() {
+        let frames = (0..5).map(|_| super::super::Keyframe {
+            length: 1e9, start: Value::Num(1.0), end: Value::Num(1.0),
+            easing: easing::LINEAR, args: Vec::new(),
+        }).collect();
+        let mut anim = (*super::super::load::from_json(
+            r#"{"animations":{"long":{"loop":true,"animation_length":1}}}"#, "long"
+        ).unwrap()[0].anim).clone();
+        anim.length = 5e9;
+        let channel = Channel::new(frames);
+        let mut budget = 65_536;
+        assert!(refit(&anim, &channel, false, 0.01, &mut budget).is_none());
+        assert_eq!(budget, 65_536);
+        let points: Vec<_> = (0..8192).map(|i| (i as f32, i as f32 / 8.0)).collect();
+        assert_eq!(fitted_end(&points, 0, 0.01), points.len()-1);
+    }
+
+    #[test]
+    fn slope_fit_never_exceeds_the_sample_tolerance() {
+        let points: Vec<_> = (0..1000).map(|i| (i as f32, (i as f32/25.0).sin())).collect();
+        let mut a = 0;
+        while a+1 < points.len() {
+            let b = fitted_end(&points, a, 0.01);
+            let first = points[a]; let last = points[b];
+            for p in &points[a..=b] {
+                let predicted = lerp(first.1, last.1, (p.0-first.0)/(last.0-first.0));
+                assert!((predicted-p.1).abs() <= 0.010001);
+            }
+            a = b;
+        }
+    }
 
     #[test]
     fn torso_and_carried_limbs_fade_together() {

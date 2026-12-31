@@ -78,6 +78,12 @@ fn samples_in(packet: &[u8]) -> Option<usize> {
     Some(frames * frame).filter(|n| (1..=FRAME).contains(n))
 }
 
+// WASM is 32-bit: even an ordinary several-kilobyte packet stream can overflow
+// size * 8 * RATE in usize before the division. Use wide arithmetic for the limit.
+fn bitrate(bytes: usize, samples: usize) -> u64 {
+    bytes as u64 * 8 * RATE as u64 / samples as u64
+}
+
 fn varint_size(v: usize) -> usize {
     (usize::BITS - (v | 1).leading_zeros()).div_ceil(7) as usize
 }
@@ -112,8 +118,8 @@ impl Song {
         if samples <= pre_skip {
             return bad("the song has no sound");
         }
-        let bits = size * 8 * RATE / samples;
-        if bits > MOST_BITS {
+        let bits = bitrate(size, samples);
+        if bits > MOST_BITS as u64 {
             return bad(format!("the song has {bits} bits a second, over the {MOST_BITS} allowed"));
         }
         if end_trim >= samples - pre_skip {
@@ -203,6 +209,7 @@ impl Song {
                 }
                 page = Some(*on);
                 if let Some(at) = ogg.positions[*on] {
+                    if at < now { return bad("the song's positions move backwards"); }
                     before = (now, samples);
                     now = at;
                 }
@@ -538,6 +545,7 @@ const DECODED: usize = RATE;
 
 struct Sounding {
     stream: AudioStreamRef,
+    entity: EntityRef,
     tape: Tape,
     over: bool,
     volume: f32,
@@ -596,7 +604,16 @@ impl Voice {
         // No output, or too many streams: asked again while the emote goes on.
         let Ok(stream) = host.open_audio_stream(&spec) else { return };
         let tape = Tape::new(self.song.clone(), at);
-        self.sounding = Some(Sounding { stream, tape, over: false, volume: volume * ducking, ducking });
+        self.sounding = Some(Sounding { stream, entity, tape, over: false, volume: volume * ducking, ducking });
+    }
+
+    // A respawn or tracking update can replace an entity between audio ticks. The
+    // stream is anchored to the old handle, not to the UUID: reopen at the current clock.
+    fn reposition(&mut self, entity: EntityRef) {
+        if self.sounding.as_ref().is_some_and(|s| s.entity != entity) {
+            self.sounding = None;
+            self.wait = 0;
+        }
     }
 
     fn feed(&mut self, volume: f32, floor: f32) {
@@ -688,6 +705,7 @@ impl Music {
                 s.voice.sounding = None;
                 continue;
             };
+            s.voice.reposition(entity);
             let floor = if s.own { 1.0 } else { floor };
             let volume = if even { s.voice.song.volume() } else { 1.0 };
             if s.voice.sounding.is_none() {
@@ -703,3 +721,14 @@ impl Music {
 #[cfg(test)]
 #[path = "song_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod bugfix_tests {
+    use super::*;
+    #[test]
+    fn large_opus_bitrate_calculation_is_wasm32_safe() {
+        assert_eq!(bitrate(1_048_576, 48_000 * 60), 139_810);
+        assert!(bitrate(1_048_576, 48_000 * 60) > MOST_BITS as u64);
+        assert_eq!(bitrate(600_000, 48_000 * 60), 80_000);
+    }
+}

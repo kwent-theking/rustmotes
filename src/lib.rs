@@ -69,8 +69,10 @@ impl Rustmotes {
         if host.mod_screen() != Some(ID) || host.observed_screen_id().is_some_and(|s| s.id == "link_prompt") {
             return Flow::Continue;
         }
+        // Match the game tick's game → UI lock order.
+        let mut game = self.game();
         let mut ui = self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        input(&mut ui, &mut self.game());
+        input(&mut ui, &mut game);
         Flow::Cancel
     }
 }
@@ -172,12 +174,20 @@ impl Hooks for Rustmotes {
         self.game().reload();
     }
 
-    fn client_player_logging_in(&self, _: &mut dyn ClientHost, event: &mut ClientPlayerLoggingInEvent) {
-        self.game().joined(event.uuid);
+    fn client_player_logging_in(&self, host: &mut dyn ClientHost, event: &mut ClientPlayerLoggingInEvent) {
+        let mut game = self.game();
+        if self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).world_left() {
+            game.library.save(host);
+        }
+        game.joined(host, event.uuid);
     }
 
     fn client_player_logging_out(&self, host: &mut dyn ClientHost, _: &mut ClientPlayerLoggingOutEvent) {
-        self.game().left(host);
+        let mut game = self.game();
+        if self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).world_left() {
+            game.library.save(host);
+        }
+        game.left(host);
     }
 
     fn client_entity_leave(&self, _: &mut dyn ClientHost, event: &mut ClientEntityLeaveEvent<'_>) {

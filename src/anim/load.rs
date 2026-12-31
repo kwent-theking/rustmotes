@@ -81,27 +81,36 @@ fn finish(info: &Json, fallback: &str, mut anim: Animation) -> Emote {
 
 const PLAYER_ANIMATOR_VERSION: i32 = 3;
 
+fn time(node: &Json, key: &str) -> Result<Option<f32>, String> {
+    match node.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => v.f32().filter(|t| t.is_finite() && *t >= 0.0).map(Some)
+            .ok_or_else(|| format!("invalid animation time: {key}")),
+    }
+}
+
 fn emotecraft(root: &Json, file: &str) -> Result<Emote, String> {
     let version = root.get("version").and_then(Json::num).unwrap_or(1.0) as i32;
     if version > PLAYER_ANIMATOR_VERSION {
         return Err(format!("the file is version {version}, newer than Rustmotes reads"));
     }
     let node = root.get("emote").expect("the caller looked");
-    let num = |k: &str| node.get(k).and_then(Json::f32);
+    let num = |k: &str| time(node, k);
     let flag = |k: &str| node.get(k).and_then(Json::bool);
     let ease_before = flag("easeBeforeKeyframe").unwrap_or(false);
-    let begin = num("beginTick");
+    let begin = num("beginTick")?;
     let mut length = begin.unwrap_or(0.0) + 1.0;
     let mut end = None;
-    if let Some(t) = num("endTick") {
+    if let Some(t) = num("endTick")? {
+        if begin.is_some_and(|b| t < b) { return Err("endTick is before beginTick".into()); }
         length = t.max(length);
         end = Some(length);
     }
-    if length.is_nan() || length <= 0.0 {
+    if !length.is_finite() || length <= 0.0 {
         return Err("endTick must be bigger than 0".into());
     }
     let mut loops = Loop::Once;
-    if let (Some(true), Some(back)) = (flag("isLoop"), num("returnTick")) {
+    if let (Some(true), Some(back)) = (flag("isLoop"), num("returnTick")?) {
         let back = (back.trunc() - 1.0).max(0.0);
         if back > length {
             return Err("returnTick must be smaller than endTick".into());
@@ -109,16 +118,17 @@ fn emotecraft(root: &Json, file: &str) -> Result<Emote, String> {
         loops = Loop::Return(back);
     }
     if loops == Loop::Once {
-        let stop = num("stopTick").unwrap_or(0.0);
+        let stop = num("stopTick")?.unwrap_or(0.0);
         length = if stop <= length { length + 3.0 } else { stop };
     }
     let degrees = flag("degrees").unwrap_or(true);
 
-    let mut moves: Vec<&Json> = node.get("moves").map(Json::items).unwrap_or(&[]).iter().collect();
-    moves.sort_by_key(|m| m.get("tick").and_then(Json::num).unwrap_or(0.0) as i64);
+    let mut moves: Vec<_> = node.get("moves").map(Json::items).unwrap_or(&[]).iter()
+        .map(|m| Ok((time(m, "tick")?.ok_or("a move has no tick")?, m)))
+        .collect::<Result<_, String>>()?;
+    moves.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut bones: Vec<(String, [Vec<Keyframe>; CHANNELS])> = Vec::new();
-    for m in moves {
-        let tick = m.get("tick").and_then(Json::f32).ok_or("a move has no tick")?;
+    for (tick, m) in moves {
         if tick > length {
             continue;
         }
@@ -239,7 +249,7 @@ fn add_part(
         let before: f32 = frames.iter().map(|f| f64::from(f.length)).sum::<f64>() as f32;
         let from = f32::from(u8::from((SCALE..BEND).contains(&channel)));
         frames.push(Keyframe {
-            length: tick - before,
+            length: (tick - before).max(0.0),
             start: frames.last().map_or(Value::Num(from), |f| f.end.clone()),
             end: Value::Num(v),
             easing,
@@ -288,11 +298,12 @@ fn bedrock(root: &Json, key: &str, a: &Json) -> Result<Emote, String> {
         }
         bones.push((bone_name(name), bone));
     }
-    let length = match a.get("animation_length").and_then(Json::f32) {
+    let length = match time(a, "animation_length")? {
         Some(s) => s * 20.0,
         None => bones.iter().flat_map(|(_, b)| b.iter().map(Channel::last_time)).fold(0.0, f32::max),
     };
-    let loops = if let Some(t) = a.get("loopTick").and_then(Json::f32) {
+    if !length.is_finite() || length < 0.0 { return Err("invalid animation length".into()); }
+    let loops = if let Some(t) = time(a, "loopTick")? {
         if !(0.0..=length).contains(&(t * 20.0)) {
             return Err("loopTick must be inside the animation".into());
         }
@@ -328,7 +339,10 @@ fn bedrock(root: &Json, key: &str, a: &Json) -> Result<Emote, String> {
         .filter_map(|(c, p)| Some((bone_name(c), bone_name(p.str()?))))
         .collect();
     let info = a.get("player_animation_library").unwrap_or(&empty);
-    let num = |k: &str| info.get(k).and_then(Json::f32);
+    let begin = time(info, "beginTick")?;
+    let end = time(info, "endTick")?;
+    if begin.is_some_and(|b| b > length) || end.is_some_and(|e| e > length)
+        || begin.zip(end).is_some_and(|(b, e)| b > e) { return Err("invalid animation transition times".into()); }
     let anim = Animation {
         id: 0,
         length,
@@ -336,8 +350,8 @@ fn bedrock(root: &Json, key: &str, a: &Json) -> Result<Emote, String> {
         player_animator: info.get("format").and_then(Json::str) == Some("PLAYER_ANIMATOR"),
         bend_others: info.get("applyBendToOtherBones").and_then(Json::bool).unwrap_or(false),
         ease_before: info.get("easeBeforeKeyframe").and_then(Json::bool).unwrap_or(true),
-        begin: num("beginTick"),
-        end: num("endTick"),
+        begin,
+        end,
         bones,
         sounds: Vec::new(),
         particles: Vec::new(),
@@ -507,6 +521,28 @@ fn spline_args(frames: &mut [Keyframe], kind: usize) {
 #[cfg(test)]
 mod visual_tests {
     use super::*;
+
+
+    #[test]
+    fn rejects_invalid_animation_and_move_times() {
+        for length in ["-1", "1e100", "\"NaN\""] {
+            let text = format!(r#"{{"animations":{{"bad":{{"animation_length":{length}}}}}}}"#);
+            assert!(from_json(&text, "bad").is_err(), "{text}");
+        }
+        for tick in ["-1", "\"NaN\""] {
+            let text = format!(r#"{{"emote":{{"endTick":10,"moves":[{{"tick":{tick},"head":{{"pitch":90}}}}]}}}}"#);
+            assert!(from_json(&text, "bad").is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn fractional_player_animator_moves_are_sorted() {
+        let ordered = r#"{"emote":{"endTick":10,"moves":[{"tick":0.25,"head":{"pitch":10}},{"tick":0.5,"head":{"pitch":20}}]}}"#;
+        let shuffled = r#"{"emote":{"endTick":10,"moves":[{"tick":0.5,"head":{"pitch":20}},{"tick":0.25,"head":{"pitch":10}}]}}"#;
+        let a = from_json(ordered, "a").unwrap().remove(0);
+        let b = from_json(shuffled, "b").unwrap().remove(0);
+        assert_eq!(a.anim.bones, b.anim.bones);
+    }
 
     #[test]
     fn bedrock_keyframes_are_sorted_numerically_before_interpolation() {
