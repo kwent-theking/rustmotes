@@ -1,0 +1,13 @@
+[package]
+name = "horizon-native-entry"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "entry.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+mod-rustmotes = { path = "../mod" }
+horizon-mod-native-bridge.workspace = true

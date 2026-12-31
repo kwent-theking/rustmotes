@@ -1,0 +1,13 @@
+# Rustmotes built against the experimental Horizon native ABI. The released mod is the crate one
+# folder up: this workspace only compiles the same src/ again, and nothing here changes that build.
+[workspace]
+members = ["mod", "entry"]
+resolver = "2"
+
+[workspace.dependencies]
+horizon-mod-api = { git = "https://github.com/kwent1/horizon-native-abi", rev = "41b1ea894f215321c7322840ca6b858e53b64846" }
+horizon-mod-native-bridge = { git = "https://github.com/kwent1/horizon-native-abi", rev = "41b1ea894f215321c7322840ca6b858e53b64846", features = ["guest"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

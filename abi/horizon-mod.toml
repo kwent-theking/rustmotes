@@ -1,0 +1,12 @@
+# Its exact bytes are compiled into the library: change it only together with a new build.
+id = "rustmotes"
+name = "Rustmotes"
+version = "0.1.3"
+description = "Rustmotes is a mod that supports Emotecraft. Play emotes, and see the emotes of everyone on servers with Emotecraft."
+authors = ["kwent"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[abi]
+bridge = 1
