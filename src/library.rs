@@ -39,8 +39,8 @@ pub enum From {
 pub struct Entry {
     pub emote: Arc<Emote>,
     pub from: From,
-    /// The sprite of its icon, with the image's side in pixels.
-    pub icon: Option<(String, f32)>,
+    /// The atlas or dynamic sprite containing the whole icon.
+    pub icon: Option<String>,
 }
 
 pub struct Library {
@@ -137,8 +137,8 @@ impl Library {
     // A corrupt icon or rejected upload must not poison all future rescans for this UUID.
     // Keep the last successful texture identity; compare file contents to detect edits.
     fn icon(
-        &mut self, id: (u128, From), file: &[u8], make: impl FnOnce(bool) -> Option<(String, f32)>,
-    ) -> Option<(String, f32)> {
+        &mut self, id: (u128, From), file: &[u8], make: impl FnOnce(bool) -> Option<String>,
+    ) -> Option<String> {
         let mut hash = DefaultHasher::new();
         file.hash(&mut hash);
         let fingerprint = hash.finish();
@@ -174,11 +174,11 @@ impl Library {
     /// Keep textures referenced by visible entries, in-progress local scans, or latent offers.
     fn prune_icons(&mut self, mut free: impl FnMut(&str) -> bool) {
         let live: HashSet<_> = self.entries.iter().chain(&self.fresh).chain(self.server_offers.values())
-            .filter_map(|e| e.icon.as_ref().map(|(name, _)| name.as_str())).collect();
+            .filter_map(|e| e.icon.as_deref()).collect();
         self.icons_dirty = false;
         self.icons.retain(|_, icon| {
-            if live.contains(icon.sprite.0.as_str()) { true }
-            else if free(&icon.sprite.0) { false }
+            if live.contains(icon.sprite.as_str()) { true }
+            else if free(&icon.sprite) { false }
             else { self.icons_dirty = true; true }
         });
     }
@@ -225,7 +225,7 @@ impl Library {
             match load::from_json(text, name) {
                 Ok(emotes) => {
                     for emote in emotes {
-                        let icon = Some((format!("rustmotes:icon/{name}"), 256.0));
+                        let icon = Some(format!("rustmotes:icon/{name}"));
                         // Some servers send their offers immediately on join, before our built-ins
                         // have finished loading. Never show the same UUID twice.
                         self.entries.retain(|e| e.emote.id() != emote.id());
@@ -357,10 +357,10 @@ const MOST_ICON: u32 = 1024;
 
 struct Icon {
     fingerprint: u64,
-    sprite: (String, f32),
+    sprite: String,
 }
 
-fn make_icon(host: &mut dyn ClientHost, (id, from): (u128, From), file: &[u8], replace: bool) -> Option<(String, f32)> {
+fn make_icon(host: &mut dyn ClientHost, (id, from): (u128, From), file: &[u8], replace: bool) -> Option<String> {
     let read = if file.starts_with(b"\x89PNG") {
         crate::png::read(file).map_err(String::from)
     } else {
@@ -389,7 +389,7 @@ fn make_icon(host: &mut dyn ClientHost, (id, from): (u128, From), file: &[u8], r
         host.create_dynamic_texture_with(&name, image.width, image.height, &image.rgba, sampler)
     };
     match result {
-        Ok(()) => Some((name.to_string(), image.width as f32)),
+        Ok(()) => Some(name.to_string()),
         Err(e) => {
             eprintln!("[rustmotes] an emote's icon was left out: {e:?}");
             None
@@ -416,7 +416,7 @@ mod tests {
         library.tick(&mut host); // Cat built-in replaces the early remote offer.
         assert_eq!(library.entries.iter().filter(|e| e.emote.id()==id).count(), 1);
         assert_eq!(library.get(id).unwrap().from, From::BuiltIn);
-        let sprite = ("server-icon".to_owned(), 64.0);
+        let sprite = "server-icon".to_owned();
         library.icon((id, From::Server), b"file", |_| Some(sprite.clone()));
         library.server_offers.get_mut(&id).unwrap().icon = Some(sprite);
         library.prune_icons(|_| panic!("still referenced"));
@@ -430,11 +430,11 @@ mod tests {
     fn rescanning_icons_retries_failures_and_updates_changed_files() {
         let mut library = Library::default();
         assert_eq!(library.icon((1, From::File), b"broken", |replace| { assert!(!replace); None }), None);
-        let good = ("icon".to_owned(), 64.0);
+        let good = "icon".to_owned();
         assert_eq!(library.icon((1, From::File), b"fixed", |replace| { assert!(!replace); Some(good.clone()) }), Some(good.clone()));
         assert_eq!(library.icon((1, From::File), b"fixed", |_| panic!("unchanged icon re-uploaded")), Some(good.clone()));
         assert_eq!(library.icon((1, From::File), b"broken again", |replace| { assert!(replace); None }), None);
-        let resized = ("icon".to_owned(), 128.0);
+        let resized = "icon".to_owned();
         assert_eq!(library.icon((1, From::File), b"fixed again", |replace| { assert!(replace); Some(resized.clone()) }), Some(resized));
     }
 }

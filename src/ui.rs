@@ -11,6 +11,14 @@ use std::sync::Arc;
 
 type Rect = [f32; 4];
 
+/// Draw the full sprite independently of its actual pixels (including resource-pack replacements).
+/// Pixel rectangles are for slicing sheets; using 256px there cropped the shipped 512px RPS icon.
+fn draw_icon(draw: &mut dyn DrawContext, sprite: &str, [x, y, w, h]: Rect) {
+    let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+    let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    draw.sprite_quad(sprite, corners, uv, None);
+}
+
 const HEADER: f32 = 33.0;
 const FOOTER: f32 = 33.0;
 const ROW: f32 = 36.0;
@@ -322,9 +330,7 @@ impl Ui {
                 }
                 let moving = over.then(|| self.over.map_or(0, |(_, t)| host.millis().saturating_sub(t)));
                 match e.icon.as_ref().filter(|_| icons) {
-                    Some((sprite, side)) => {
-                        d.sprite(sprite, [0.0, 0.0, *side, *side], r, None);
-                    }
+                    Some(sprite) => draw_icon(d, sprite, r),
                     None => person(d, host, &e.emote, moving, r, 2.0, [0.0; 2]),
                 }
             } else if id.is_some() {
@@ -409,8 +415,8 @@ impl Ui {
                 self.look(host, before, id);
             }
             d.focus_target(r, FocusKind::Row);
-            if let Some((sprite, side)) = &e.icon {
-                d.sprite(sprite, [0.0, 0.0, *side, *side], [r[0] + 2.0, r[1] + 2.0, 32.0, 32.0], None);
+            if let Some(sprite) = &e.icon {
+                draw_icon(d, sprite, [r[0] + 2.0, r[1] + 2.0, 32.0, 32.0]);
             }
             let left = r[0] + 38.0;
             if d.push_clip([left, r[1], r[2] - 40.0, ROW]).is_ok() {
@@ -912,12 +918,35 @@ mod tests {
         fn text_width(&self, text: &str) -> f32 { text.chars().count() as f32 * 6.0 }
         fn draw_menu_background(&mut self, _: Rect, _: bool) {}
         fn sprite(&mut self, _: &str, _: Rect, _: Rect, _: Option<u32>) -> bool { true }
+        fn sprite_quad(&mut self, _: &str, _: [[f32; 2]; 4], _: [[f32; 2]; 4], _: Option<u32>) -> bool { true }
         fn text(&mut self, _: &str, _: [f32; 2], _: u32, _: bool) {}
         fn fill(&mut self, _: Rect, _: u32) {}
         fn request_cursor(&mut self, _: CursorShape) {}
     }
 
 
+
+    #[test]
+    fn full_icon_uses_entire_sprite_even_when_the_art_is_512px() {
+        let art = include_bytes!("../assets/rustmotes/textures/gui/sprites/icon/rock_paper_scissors.png");
+        let width = u32::from_be_bytes(art[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(art[20..24].try_into().unwrap());
+        assert_eq!((width, height), (512, 512));
+        struct Probe(bool);
+        impl DrawContext for Probe {
+            fn sprite_quad(&mut self, name: &str, corners: [[f32; 2]; 4], uv: [[f32; 2]; 4], tint: Option<u32>) -> bool {
+                assert_eq!(name, "rustmotes:icon/rock_paper_scissors");
+                assert_eq!(corners, [[20., 30.], [52., 30.], [52., 62.], [20., 62.]]);
+                assert_eq!(uv, [[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+                assert_eq!(tint, None);
+                self.0 = true;
+                true
+            }
+        }
+        let mut probe = Probe(false);
+        draw_icon(&mut probe, "rustmotes:icon/rock_paper_scissors", [20., 30., 32., 32.]);
+        assert!(probe.0);
+    }
 
     #[test]
     fn multiple_terminal_inputs_in_one_tick_only_queue_one_action() {

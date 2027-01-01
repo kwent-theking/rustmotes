@@ -1,6 +1,6 @@
 [package]
 name = "mod-rustmotes"
-version = "0.1.4-bugfix1"
+version = "0.1.5"
 edition = "2024"
 
 [dependencies]
@@ -15,4 +15,4 @@ opuscule = "=0.2.2"
 
 # The SDK build this mod is made for: `cargo horizon-mod update` moves it.
 [package.metadata.horizon]
-sdk = "b7fad5b4222906033b3a3621924169e9256b1eee"
+sdk = "0632bb989214233e82dcd837950a521c15d97d02"

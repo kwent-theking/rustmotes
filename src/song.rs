@@ -15,8 +15,9 @@ const MOST_BYTES: usize = 1_048_576;
 const MOST_BITS: usize = 96_000;
 /// The most samples a packet can hold: 120 ms.
 const FRAME: usize = RATE * 120 / 1000;
-/// What a decoder needs before the place it starts at to sound right: 80 ms.
-const PREROLL: usize = RATE * 80 / 1000;
+/// Warm the Opus prediction state for a bounded 160 ms when joining mid-emote or looping.
+/// The usual 80 ms left a transient on noise-like clips, especially on a seek near the end.
+const PREROLL: usize = RATE * 160 / 1000;
 
 pub struct Song {
     pre_skip: usize,
@@ -542,6 +543,9 @@ const RANGE: f32 = 16.0;
 const MEASURED: usize = RATE / 2;
 /// The most samples decoded for a voice a tick: a loop of nearly nothing would never fill the stream.
 const DECODED: usize = RATE;
+// One seek plus a normal ahead buffer fits a voice's one-tick decode budget, even
+// when the seek and final buffer positions each fall inside a maximum-size packet.
+const _: () = assert!(PREROLL + 2 * FRAME + AHEAD as usize * RATE / 1000 <= DECODED);
 
 struct Sounding {
     stream: AudioStreamRef,

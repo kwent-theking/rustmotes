@@ -73,6 +73,27 @@ fn a_song_joined_halfway_sounds_the_same() {
     }
 }
 
+/// Always exercised, even when the optional external Opus corpus is absent. The 240 ms
+/// mono fixture is deterministic white test noise, not a song (FFmpeg anoisesrc seed 404,
+/// 48 kHz, amplitude .05, libopus 64 kb/s CBR, 20 ms packets).
+#[test]
+fn joining_noise_midway_converges_without_unbounded_decoder_work() {
+    let song = Arc::new(Song::from_file(include_bytes!("test_audio/seek-noise.opus")).unwrap());
+    let whole = play(&song, 0, song.playable());
+    for percent in [10, 35, 50, 90, 95] {
+        let at = whole.len() * percent / 100;
+        let joined = play(&song, at, whole.len() - at);
+        assert_eq!(joined.len(), whole.len() - at);
+        let (peak, snr) = off(&joined, &whole[at..]);
+        assert!(snr > 30.0, "seek {percent}%: peak delta {peak}, SNR {snr:.2} dB");
+
+        let mut tape = Tape::new(song.clone(), at);
+        let mut pcm = [0; FRAME];
+        assert!(tape.next(&mut pcm).is_some());
+        assert!(tape.decoded <= PREROLL + 2 * FRAME);
+    }
+}
+
 #[test]
 fn songs_go_through_packets() {
     for (name, song, _) in songs() {

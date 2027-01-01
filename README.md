@@ -30,8 +30,15 @@ and see the emotes of everyone else on servers that have Emotecraft, whether the
 
 ## Nightly compatibility
 
-Version 0.1.4 targets Horizon's 31 December 2026 Nightly, build
-`b7fad5b4222906033b3a3621924169e9256b1eee`. It restores your camera if you leave mid-emote,
+**Rustmotes 0.1.5** targets Horizon's 1 January 2027 Nightly,
+`0632bb989214233e82dcd837950a521c15d97d02` (Minecraft 26.4.1). Install the Jan 1 `.hmod` in
+`horizon-mods/` in place of the previous Rustmotes package; do not keep two copies.
+The mod ID, configuration format and network protocol are unchanged. Joining an
+already-playing emote or looping its Opus audio now gives the decoder slightly more
+history to avoid a brief sound mismatch; this does not decode from the start of a long file.
+The wheel and emote list now display the full Rock Paper Scissors icon instead of its top-left quarter.
+
+Rustmotes restores your camera if you leave mid-emote,
 ignores accidental clicks while the wheel opens, and clears the cached entity when a remote
 player disappears so their emote isn't drawn or heard on an unrelated player.
 
@@ -41,7 +48,7 @@ settings controls separate, avoids selecting stale entries after page/scroll cha
 refreshes edited icons when rescanning the emote library. It also keeps the wheel instructions
 from covering the keybind controls with longer translations at the minimum GUI size.
 
-## Bugfix 1
+## Fixes carried over from 0.1.4-bugfix1
 
 - Hardened imported animation timing, reflected and flattened parent transforms, and Molang
   expressions; kept large/discontinuous emotes from stalling or losing step poses during packet
@@ -51,6 +58,8 @@ from covering the keybind controls with longer translations at the minimum GUI s
 - Incrementally rescanned emote libraries, resolved local/server UUID conflicts, reclaimed
   unused icon textures, and preserved pending selections and cursor state across UI transitions.
 - Fixed WASM32 audio bitrate arithmetic and optional icon / malformed varint parsing.
+
+See [the full 0.1.5 release notes](https://github.com/kwent1/rustmotes/blob/v0.1.5/CHANGELOG.md) for all fixes since 0.1.4.
 
 ## Building
 
